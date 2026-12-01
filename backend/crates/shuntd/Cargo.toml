@@ -1,0 +1,23 @@
+[package]
+name = "shuntd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+embed-ui = ["shunt-web/embed-ui"]
+
+[dependencies]
+axum.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shunt-core = { path = "../shunt-core" }
+shunt-routing = { path = "../shunt-routing" }
+shunt-web = { path = "../shunt-web" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

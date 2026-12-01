@@ -1,0 +1,13 @@
+# Rust / Cargo
+/backend/target/
+**/target/
+
+# Frontend (Round 7C)
+/frontend/node_modules/
+/frontend/dist/
+**/.vite/
+
+# Local runtime / test state
+*.db
+*.log
+.DS_Store

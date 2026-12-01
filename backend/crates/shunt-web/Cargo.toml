@@ -1,0 +1,33 @@
+[package]
+name = "shunt-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+embed-ui = ["dep:rust-embed"]
+
+[dependencies]
+argon2.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+password-hash.workspace = true
+rust-embed = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+shunt-core = { path = "../shunt-core" }
+shunt-routing = { path = "../shunt-routing" }
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
