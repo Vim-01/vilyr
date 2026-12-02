@@ -160,7 +160,7 @@ export function startRealtime(): void {
         telemetryState.value = {
           ...telemetryState.value,
           mem_available_kib: ev.mem_available_kib,
-          shuntd_rss_kib: ev.shuntd_rss_kib,
+          vilyrd_rss_kib: ev.vilyrd_rss_kib,
           core_rss_kib: ev.core_rss_kib,
           conntrack_count: ev.conntrack_count,
         };

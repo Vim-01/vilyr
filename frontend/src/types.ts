@@ -266,7 +266,7 @@ export interface SystemTelemetry {
   mem_total_kib: number;
   mem_available_kib: number;
   mem_free_kib: number;
-  shuntd_rss_kib: number;
+  vilyrd_rss_kib: number;
   core_rss_kib: number;
   conntrack_count: number;
   conntrack_max: number;

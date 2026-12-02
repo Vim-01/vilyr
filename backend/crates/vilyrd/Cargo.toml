@@ -1,0 +1,23 @@
+[package]
+name = "vilyrd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+embed-ui = ["vilyr-web/embed-ui"]
+
+[dependencies]
+axum.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vilyr-core = { path = "../vilyr-core" }
+vilyr-routing = { path = "../vilyr-routing" }
+vilyr-web = { path = "../vilyr-web" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

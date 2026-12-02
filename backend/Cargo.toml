@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/shunt-core",
-    "crates/shunt-routing",
-    "crates/shunt-web",
-    "crates/shuntd",
+    "crates/vilyr-core",
+    "crates/vilyr-routing",
+    "crates/vilyr-web",
+    "crates/vilyrd",
 ]
 
 [workspace.package]

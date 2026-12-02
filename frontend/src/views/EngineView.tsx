@@ -90,7 +90,7 @@ export function EngineView(): JSX.Element {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'shunt-config-redacted.json';
+      a.download = 'vilyr-config-redacted.json';
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {

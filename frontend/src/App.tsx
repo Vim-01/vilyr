@@ -55,7 +55,7 @@ export function App(): JSX.Element {
   if (!sess) {
     return (
       <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>
-        <div className="chip chip-primary">Shunt…</div>
+        <div className="chip chip-primary">Vilyr…</div>
       </div>
     );
   }
@@ -75,7 +75,7 @@ export function App(): JSX.Element {
     <div className="app-shell">
       <aside className="nav-rail" aria-label="Primary navigation">
         <div className="brand-mark" title={t('appName')}>
-          S
+          V
         </div>
         {navItems.map((item) => (
           <button

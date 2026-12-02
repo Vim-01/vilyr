@@ -681,80 +681,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "shunt-core"
-version = "0.1.0"
-dependencies = [
- "base64",
- "bytes",
- "http-body-util",
- "hyper",
- "libc",
- "percent-encoding",
- "rustls",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tracing",
- "webpki-roots",
-]
-
-[[package]]
-name = "shunt-routing"
-version = "0.1.0"
-dependencies = [
- "libc",
- "serde",
- "shunt-core",
- "thiserror",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "shunt-web"
-version = "0.1.0"
-dependencies = [
- "argon2",
- "axum",
- "base64",
- "bytes",
- "getrandom",
- "http-body-util",
- "libc",
- "password-hash",
- "rust-embed",
- "serde",
- "serde_json",
- "shunt-core",
- "shunt-routing",
- "subtle",
- "thiserror",
- "tokio",
- "tokio-stream",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "shuntd"
-version = "0.1.0"
-dependencies = [
- "axum",
- "libc",
- "serde",
- "serde_json",
- "shunt-core",
- "shunt-routing",
- "shunt-web",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1016,6 +942,80 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vilyr-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "libc",
+ "percent-encoding",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots",
+]
+
+[[package]]
+name = "vilyr-routing"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "vilyr-core",
+]
+
+[[package]]
+name = "vilyr-web"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "axum",
+ "base64",
+ "bytes",
+ "getrandom",
+ "http-body-util",
+ "libc",
+ "password-hash",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "vilyr-core",
+ "vilyr-routing",
+]
+
+[[package]]
+name = "vilyrd"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "vilyr-core",
+ "vilyr-routing",
+ "vilyr-web",
+]
 
 [[package]]
 name = "walkdir"

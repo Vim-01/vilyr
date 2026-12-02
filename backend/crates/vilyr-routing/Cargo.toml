@@ -1,0 +1,14 @@
+[package]
+name = "vilyr-routing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+vilyr-core = { path = "../vilyr-core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

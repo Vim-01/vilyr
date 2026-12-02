@@ -31,7 +31,7 @@ export function DiagnosticsView(): JSX.Element {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = 'shunt-diagnostic-bundle.json';
+      a.download = 'vilyr-diagnostic-bundle.json';
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {

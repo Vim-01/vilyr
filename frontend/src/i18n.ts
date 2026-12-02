@@ -1,7 +1,7 @@
 import { signal } from '@preact/signals';
 import type { Language } from './types';
 
-const LS_LANG = 'shunt.lang';
+const LS_LANG = 'vilyr.lang';
 
 const initialLang = (): Language => {
   try {
@@ -30,7 +30,7 @@ export function setLanguage(lang: Language): void {
 
 const dict = {
   ru: {
-    appName: 'Shunt',
+    appName: 'Vilyr',
     appSubtitle: 'Edge Selective Router',
     navOverview: 'Обзор',
     navNodes: 'Серверы',
@@ -38,9 +38,9 @@ const dict = {
     navEngine: 'Ядро',
     navDiagnostics: 'Диагностика',
     logout: 'Выйти',
-    setupTitle: 'Первичная настройка Shunt',
+    setupTitle: 'Первичная настройка Vilyr',
     setupDesc: 'Создайте локальный пароль администратора. Первичная настройка разрешена только из локальной сети (RFC1918 / localhost).',
-    loginTitle: 'Вход в Shunt',
+    loginTitle: 'Вход в Vilyr',
     loginDesc: 'Введите учётные данные маршрутизатора для управления туннелями и правилами.',
     username: 'Имя пользователя',
     password: 'Пароль (мин. 8 символов)',
@@ -67,7 +67,7 @@ const dict = {
     syncViaProxy: 'Через активный прокси',
     ramTelemetry: 'ОЗУ маршрутизатора (256 MiB бюджет)',
     ramAvail: 'Доступно',
-    ramDaemon: 'shuntd RSS',
+    ramDaemon: 'vilyrd RSS',
     ramCore: 'Ядро RSS',
     netTelemetry: 'Соединения и Conntrack',
     hwTelemetry: 'SoC и Flash',
@@ -152,7 +152,7 @@ const dict = {
     decisionBlock: 'БЛОК',
   },
   en: {
-    appName: 'Shunt',
+    appName: 'Vilyr',
     appSubtitle: 'Edge Selective Router',
     navOverview: 'Overview',
     navNodes: 'Servers',
@@ -160,9 +160,9 @@ const dict = {
     navEngine: 'Engine',
     navDiagnostics: 'Diagnostics',
     logout: 'Sign out',
-    setupTitle: 'Initial Shunt Setup',
+    setupTitle: 'Initial Vilyr Setup',
     setupDesc: 'Create the local router admin password. Initial setup is allowed only from LAN (RFC1918 / localhost).',
-    loginTitle: 'Sign in to Shunt',
+    loginTitle: 'Sign in to Vilyr',
     loginDesc: 'Authenticate to manage tunnels, selective DNS/nftables routing, and system tuning.',
     username: 'Username',
     password: 'Password (min 8 chars)',
@@ -189,7 +189,7 @@ const dict = {
     syncViaProxy: 'Sync via Proxy',
     ramTelemetry: 'Router Memory (256 MiB Budget)',
     ramAvail: 'Available',
-    ramDaemon: 'shuntd RSS',
+    ramDaemon: 'vilyrd RSS',
     ramCore: 'Core RSS',
     netTelemetry: 'Sockets & Conntrack',
     hwTelemetry: 'SoC Temp & Flash',

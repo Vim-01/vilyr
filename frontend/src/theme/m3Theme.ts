@@ -17,8 +17,8 @@ export const SEED_PRESETS: SeedPreset[] = [
   { id: 'amber', hue: 72, chroma: 0.135, swatch: '#d97706' },
 ];
 
-const LS_SEED = 'shunt.themeSeed';
-const LS_MODE = 'shunt.themeMode';
+const LS_SEED = 'vilyr.themeSeed';
+const LS_MODE = 'vilyr.themeMode';
 
 function srgbToLinear(c: number): number {
   return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;

@@ -77,7 +77,7 @@ export function AuthGate({ initialized }: { initialized: boolean }): JSX.Element
         <div className="row-between" style={{ marginBottom: '12px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             <div className="brand-mark" style={{ marginBottom: 0 }}>
-              S
+              V
             </div>
             <div>
               <h1 style={{ margin: 0, fontSize: '1.25rem' }}>

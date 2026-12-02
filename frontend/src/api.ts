@@ -160,7 +160,7 @@ export interface SseHandlers {
   onLog: (ev: { line: string }) => void;
   onTelemetry: (ev: {
     mem_available_kib: number;
-    shuntd_rss_kib: number;
+    vilyrd_rss_kib: number;
     core_rss_kib: number;
     conntrack_count: number;
   }) => void;

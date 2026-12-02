@@ -207,7 +207,7 @@ export function OverviewView(): JSX.Element {
                 {t('ramAvail')}: <strong>{memAvailMib} / {memTotalMib} MiB</strong>
               </div>
               <div className="muted">
-                {t('ramDaemon')}: {tel ? `${(tel.shuntd_rss_kib / 1024).toFixed(1)} MiB` : '—'}
+                {t('ramDaemon')}: {tel ? `${(tel.vilyrd_rss_kib / 1024).toFixed(1)} MiB` : '—'}
               </div>
               <div className="muted">
                 {t('ramCore')}: {tel ? `${(tel.core_rss_kib / 1024).toFixed(1)} MiB` : '—'}
