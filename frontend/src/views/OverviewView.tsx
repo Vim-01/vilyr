@@ -199,7 +199,7 @@ export function OverviewView(): JSX.Element {
                 stroke-linecap="round"
               />
               <text x="32" y="36" text-anchor="middle" fill="var(--md-on-surface)" font-size="12" font-weight="700">
-                {memAvailMib}M
+                {memAvailMib >= 10240 ? `${(memAvailMib / 1024).toFixed(0)}G` : `${memAvailMib}M`}
               </text>
             </svg>
             <div style={{ fontSize: '0.84rem' }}>

@@ -25,7 +25,3 @@ start_service() {
 reload_service() {
 	procd_send_signal shuntd '*' HUP
 }
-
-service_triggers() {
-	procd_add_reload_trigger "network"
-}

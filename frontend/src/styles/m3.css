@@ -290,12 +290,12 @@ textarea {
   display: none;
 }
 
-.mobile-only-logout {
+.m3-btn.mobile-only-logout {
   display: none;
 }
 
 @media (max-width: 767px) {
-  .mobile-only-logout {
+  .m3-btn.mobile-only-logout {
     display: inline-flex;
   }
   .nav-rail {

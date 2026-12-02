@@ -5,7 +5,8 @@ use crate::trie::{normalize_domain, DomainTrie};
 use serde::{Deserialize, Serialize};
 use shunt_core::{AppConfig, DeviceMode, DeviceRule, RoutingPreset, RuleAction, RuleKind};
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -663,18 +664,106 @@ impl DnsForwarderHandle {
     }
 }
 
-/// Starts RFC 1035 UDP + TCP DNS listeners that populate nftables proxy sets before replying.
+fn bind_v6_dual_stack_fd(sock_type: libc::c_int, addr: SocketAddrV6) -> std::io::Result<OwnedFd> {
+    unsafe {
+        let fd = libc::socket(libc::AF_INET6, sock_type, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let owned = OwnedFd::from_raw_fd(fd);
+        let one: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            owned.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&raw const one).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        if addr.ip().is_unspecified() {
+            let zero: libc::c_int = 0;
+            if libc::setsockopt(
+                owned.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&raw const zero).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            ) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        let mut sin6: libc::sockaddr_in6 = std::mem::zeroed();
+        sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        sin6.sin6_port = addr.port().to_be();
+        sin6.sin6_flowinfo = addr.flowinfo();
+        sin6.sin6_addr = libc::in6_addr {
+            s6_addr: addr.ip().octets(),
+        };
+        sin6.sin6_scope_id = addr.scope_id();
+        if libc::bind(
+            owned.as_raw_fd(),
+            (&raw const sin6).cast(),
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        ) < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if sock_type == libc::SOCK_STREAM && libc::listen(owned.as_raw_fd(), 128) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(owned)
+    }
+}
+
+async fn bind_udp_dual_stack(bind_addr: SocketAddr) -> Result<UdpSocket, std::io::Error> {
+    if let SocketAddr::V6(v6) = bind_addr {
+        match bind_v6_dual_stack_fd(libc::SOCK_DGRAM, v6) {
+            Ok(fd) => {
+                let std_sock = std::net::UdpSocket::from(fd);
+                std_sock.set_nonblocking(true)?;
+                return UdpSocket::from_std(std_sock);
+            }
+            Err(e) if v6.ip().is_unspecified() => {
+                warn!("IPv6 dual-stack UDP bind on {bind_addr} failed ({e}); falling back to IPv4");
+                return UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, v6.port()))).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    UdpSocket::bind(bind_addr).await
+}
+
+async fn bind_tcp_dual_stack(bind_addr: SocketAddr) -> Result<TcpListener, std::io::Error> {
+    if let SocketAddr::V6(v6) = bind_addr {
+        match bind_v6_dual_stack_fd(libc::SOCK_STREAM, v6) {
+            Ok(fd) => {
+                let std_l = std::net::TcpListener::from(fd);
+                std_l.set_nonblocking(true)?;
+                return TcpListener::from_std(std_l);
+            }
+            Err(e) if v6.ip().is_unspecified() => {
+                warn!("IPv6 dual-stack TCP bind on {bind_addr} failed ({e}); falling back to IPv4");
+                return TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, v6.port())))
+                    .await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    TcpListener::bind(bind_addr).await
+}
+
+/// Starts RFC 1035 UDP + TCP DNS listeners (dual-stack on `[::]`) that populate nftables proxy sets before replying.
 pub async fn start_dns_forwarder(
     bind_addr: SocketAddr,
     routing: Arc<RwLock<Arc<RoutingState>>>,
     nft: Arc<dyn NftDriver>,
     cache: Arc<DnsIpCache>,
 ) -> Result<DnsForwarderHandle, RoutingError> {
-    let udp_sock = Arc::new(UdpSocket::bind(bind_addr).await?);
+    let udp_sock = Arc::new(bind_udp_dual_stack(bind_addr).await?);
     let actual_udp_addr = udp_sock.local_addr()?;
 
-    let tcp_bind = SocketAddr::new(bind_addr.ip(), actual_udp_addr.port());
-    let tcp_listener = TcpListener::bind(tcp_bind).await?;
+    let tcp_bind = SocketAddr::new(actual_udp_addr.ip(), actual_udp_addr.port());
+    let tcp_listener = bind_tcp_dual_stack(tcp_bind).await?;
     let actual_tcp_addr = tcp_listener.local_addr()?;
 
     let (shutdown_tx, mut udp_shutdown) = watch::channel(false);
@@ -1033,5 +1122,63 @@ mod tests {
         );
         let ru_ip: IpAddr = "77.88.55.242".parse().expect("ip");
         assert!(!state.should_proxy_resolved_ip(ru_ip, RuleAction::Direct, true));
+    }
+
+    #[tokio::test]
+    async fn dual_stack_forwarder_serves_both_ipv4_and_ipv6() {
+        let up = UdpSocket::bind("127.0.0.1:0").await.expect("up");
+        let up_addr = up.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..4 {
+                if let Ok((len, peer)) = up.recv_from(&mut buf).await {
+                    let mut rep = buf[..len].to_vec();
+                    if rep.len() >= 4 {
+                        rep[2] = 0x81;
+                        rep[3] = 0x80;
+                    }
+                    let _ = up.send_to(&rep, peer).await;
+                }
+            }
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.routing.preset = RoutingPreset::DirectOnly;
+        cfg.tuning.upstream_dns = up_addr.to_string();
+        cfg.tuning.upstream_dns_fallback = up_addr.to_string();
+        let routing = Arc::new(RwLock::new(Arc::new(
+            RoutingState::from_config(&cfg, "", "").expect("state"),
+        )));
+        let nft = Arc::new(crate::nft::DryRunNftDriver::new());
+        let cache = Arc::new(DnsIpCache::default());
+        let fwd = start_dns_forwarder(
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            routing,
+            nft,
+            cache,
+        )
+        .await
+        .expect("dual-stack bind");
+        let port = fwd.udp_addr.port();
+
+        let query = build_query(0x1111, "v4.example.org", 1);
+        let c4 = UdpSocket::bind("127.0.0.1:0").await.expect("c4");
+        c4.send_to(&query, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .await
+            .expect("send4");
+        let mut buf = [0u8; 512];
+        let (n4, _) = c4.recv_from(&mut buf).await.expect("recv4");
+        assert!(n4 >= 12);
+
+        if let Ok(c6) = UdpSocket::bind("[::1]:0").await {
+            if fwd.udp_addr.is_ipv6() {
+                c6.send_to(&query, SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+                    .await
+                    .expect("send6");
+                let (n6, _) = c6.recv_from(&mut buf).await.expect("recv6");
+                assert!(n6 >= 12);
+            }
+        }
+        fwd.shutdown();
     }
 }

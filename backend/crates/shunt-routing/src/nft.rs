@@ -138,30 +138,23 @@ pub fn build_nft_params(
 
     for rule in &cfg.routing.custom_rules {
         if rule.kind == RuleKind::Cidr {
-            // Validate CIDR strictly before putting it into nftables script
-            let _ = CidrSet::from_list(&rule.pattern)?;
-            let is_v6 = rule.pattern.contains(':');
+            // Canonicalize single CIDR strictly before putting it into nftables script
+            let mut single = CidrSet::new();
+            single.insert(&rule.pattern)?;
+            let v4s = single.to_v4_cidrs();
+            let v6s = single.to_v6_cidrs();
             match rule.action {
                 RuleAction::Proxy => {
-                    if is_v6 {
-                        proxy_v6.push(rule.pattern.clone());
-                    } else {
-                        proxy_v4.push(rule.pattern.clone());
-                    }
+                    proxy_v4.extend(v4s);
+                    proxy_v6.extend(v6s);
                 }
                 RuleAction::Direct => {
-                    if is_v6 {
-                        direct_v6.push(rule.pattern.clone());
-                    } else {
-                        direct_v4.push(rule.pattern.clone());
-                    }
+                    direct_v4.extend(v4s);
+                    direct_v6.extend(v6s);
                 }
                 RuleAction::Block => {
-                    if is_v6 {
-                        block_v6.push(rule.pattern.clone());
-                    } else {
-                        block_v4.push(rule.pattern.clone());
-                    }
+                    block_v4.extend(v4s);
+                    block_v6.extend(v6s);
                 }
             }
         }
@@ -297,13 +290,43 @@ pub fn render_shunt_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
     }
     out.push_str("    }\n");
 
-    // Dedicated block filter chain running before NAT/TPROXY when CIDR block rules exist
-    if !params.block_v4_cidrs.is_empty() || !params.block_v6_cidrs.is_empty() {
+    let use_tproxy = params.mode == TproxyMode::Tproxy;
+    let need_udp_guard = !use_tproxy
+        && (params.preset != RoutingPreset::DirectOnly || !params.proxy_all_macs.is_empty());
+
+    // Dedicated filter chain before NAT/TPROXY: drops explicitly blocked CIDRs and
+    // rejects non-DNS UDP in Redirect mode so QUIC/HTTP3/WebRTC fall back to proxied TCP instead of leaking direct.
+    if !params.block_v4_cidrs.is_empty() || !params.block_v6_cidrs.is_empty() || need_udp_guard {
         out.push_str(
             "    chain block_filter {\n        type filter hook prerouting priority -155; policy accept;\n",
         );
         out.push_str("        ip daddr @block_v4 drop\n");
         out.push_str("        ip6 daddr @block_v6 drop\n");
+        if need_udp_guard {
+            out.push_str("        meta mark 0xff return\n");
+            out.push_str("        meta l4proto != udp return\n");
+            out.push_str("        udp dport 53 return\n");
+            out.push_str("        ip daddr @vps_endpoints_v4 return\n");
+            out.push_str("        ip6 daddr @vps_endpoints_v6 return\n");
+            out.push_str("        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return\n");
+            out.push_str("        ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return\n");
+            out.push_str("        ether saddr @bypass_macs return\n");
+            out.push_str("        ip daddr @direct_v4 return\n");
+            out.push_str("        ip6 daddr @direct_v6 return\n");
+            out.push_str("        ether saddr @proxy_all_macs reject\n");
+            match params.preset {
+                RoutingPreset::AllProxy => {
+                    out.push_str("        reject\n");
+                }
+                RoutingPreset::SelectiveRefilter | RoutingPreset::BypassRu => {
+                    out.push_str("        ip daddr @proxy_v4 reject\n");
+                    out.push_str("        ip6 daddr @proxy_v6 reject\n");
+                    out.push_str("        ip daddr @static_cidr_v4 reject\n");
+                    out.push_str("        ip6 daddr @static_cidr_v6 reject\n");
+                }
+                RoutingPreset::DirectOnly => {}
+            }
+        }
         out.push_str("    }\n");
     }
 
@@ -327,7 +350,6 @@ pub fn render_shunt_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
         out.push_str("    }\n");
     }
 
-    let use_tproxy = params.mode == TproxyMode::Tproxy;
     let chain_type = if use_tproxy { "filter" } else { "nat" };
     let hook_priority = if use_tproxy { "mangle" } else { "dstnat - 5" };
 
@@ -550,7 +572,22 @@ impl NftDriver for SystemNftDriver {
                 ]
             };
             for args in cmds {
-                let _ = Command::new("ip").args(*args).output().await;
+                let is_cleanup = args.contains(&"del") || args.contains(&"flush");
+                match Command::new("ip").args(*args).output().await {
+                    Ok(out) if !out.status.success() && !is_cleanup => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        tracing::warn!(
+                            "ip {} failed ({}): {}",
+                            args.join(" "),
+                            out.status,
+                            stderr.trim()
+                        );
+                    }
+                    Err(e) if !is_cleanup => {
+                        tracing::warn!("failed to run 'ip {}': {e}", args.join(" "));
+                    }
+                    _ => {}
+                }
             }
             Ok(())
         })
@@ -685,5 +722,26 @@ mod tests {
             render_shunt_ruleset(&bypass_params).expect("bypass"),
             "table inet shunt\nflush table inet shunt\n"
         );
+    }
+
+    #[test]
+    fn redirect_rejects_udp_quic_leaks_and_build_params_blocks_injected_cidr() {
+        let mut cfg = AppConfig::default();
+        cfg.routing.preset = RoutingPreset::AllProxy;
+        cfg.routing.custom_rules.push(shunt_core::CustomRule {
+            id: "r1".into(),
+            kind: RuleKind::Cidr,
+            pattern: "1.2.3.4/32 }; flush ruleset; #".into(),
+            action: RuleAction::Proxy,
+            comment: None,
+        });
+        assert!(build_nft_params(&cfg, TproxyMode::Redirect, "").is_err());
+
+        cfg.routing.custom_rules.clear();
+        let params = build_nft_params(&cfg, TproxyMode::Redirect, "").expect("params");
+        let script = render_shunt_ruleset(&params).expect("render");
+        assert!(script.contains("meta l4proto != udp return"));
+        assert!(script.contains("udp dport 53 return"));
+        assert!(script.contains("reject\n"));
     }
 }

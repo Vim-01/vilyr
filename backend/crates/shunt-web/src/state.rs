@@ -100,12 +100,19 @@ impl AppState {
             &refilter_domains,
             &refilter_cidrs,
         )?);
+        let sup = self.supervisor.snapshot().await;
+        // Fail open whenever core is SafeMode or Stopped so nftables never redirects into a dead port.
+        let effective_bypass = new_cfg.bypass_enabled
+            || matches!(sup.status, CoreStatus::SafeMode | CoreStatus::Stopped);
+        let mut nft_cfg = new_cfg.clone();
+        nft_cfg.bypass_enabled = effective_bypass;
+
         let eff_mode = self.effective_tproxy_mode(&new_cfg);
-        let params = build_nft_params(&new_cfg, eff_mode, &refilter_cidrs)?;
+        let params = build_nft_params(&nft_cfg, eff_mode, &refilter_cidrs)?;
         let script = render_shunt_ruleset(&params)?;
 
         self.nft.apply_script(&script).await?;
-        let need_tproxy_policy = !new_cfg.bypass_enabled
+        let need_tproxy_policy = !effective_bypass
             && new_cfg.routing.preset != shunt_core::RoutingPreset::DirectOnly
             && eff_mode == TproxyMode::Tproxy;
         self.nft
@@ -124,7 +131,6 @@ impl AppState {
             *c = new_cfg.clone();
         }
 
-        let sup = self.supervisor.snapshot().await;
         self.sse.publish(SseMessage::Status {
             bypass_enabled: new_cfg.bypass_enabled,
             active_node_id: new_cfg.active_node_id.clone(),
@@ -206,13 +212,15 @@ impl AppState {
     }
 
     pub async fn restore_config_and_core(&self, cfg: AppConfig) -> Result<(), WebError> {
-        self.commit_config_and_routing(cfg.clone()).await?;
         if cfg.bypass_enabled || cfg.active_node().is_none() {
             self.supervisor.stop().await;
         } else {
             let mode = self.effective_tproxy_mode(&cfg);
-            let _ = self.supervisor.start_or_restart(&cfg, mode, false).await;
+            self.supervisor
+                .start_or_restart(&cfg, mode, self.dry_run_core_on_switch)
+                .await?;
         }
+        self.commit_config_and_routing(cfg).await?;
         Ok(())
     }
 
@@ -254,7 +262,8 @@ pub fn node_compatible_with_config(node: &NodeConfig, cfg: &AppConfig) -> Result
     Ok(())
 }
 
-/// Restricts custom core binary paths updated over the web API to allowlisted system prefixes.
+/// Restricts custom core binary paths updated over the web API to allowlisted system prefixes
+/// and exact core executable names (`xray`, `xray-core`, `xray-rust`).
 pub fn validate_bin_path(raw: &str) -> Result<(), WebError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains("..") {
@@ -268,9 +277,44 @@ pub fn validate_bin_path(raw: &str) -> Result<(), WebError> {
             "binary path must reside under /usr/bin/, /usr/local/bin/, or /opt/".into(),
         ));
     }
-    if Path::new(trimmed).file_name().is_none() {
+    let Some(name) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) else {
         return Err(WebError::BadRequest(
             "binary path missing executable name".into(),
+        ));
+    };
+    if !matches!(name, "xray" | "xray-core" | "xray-rust") {
+        return Err(WebError::BadRequest(
+            "binary filename must be xray, xray-core, or xray-rust".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates engine tuning ports, memory bounds, and upstream DNS `IP:port` endpoints.
+pub fn validate_tuning(tuning: &shunt_core::EngineTuning) -> Result<(), WebError> {
+    if tuning.socks_port == 0 || tuning.redir_port == 0 || tuning.dns_listen_port == 0 {
+        return Err(WebError::BadRequest(
+            "socks_port, redir_port, and dns_listen_port must be 1..=65535".into(),
+        ));
+    }
+    if tuning.go_mem_limit_mib < 16 || tuning.go_gc_percent == 0 || tuning.buffer_size_kib < 4 {
+        return Err(WebError::BadRequest(
+            "invalid engine memory or buffer tuning value".into(),
+        ));
+    }
+    if tuning
+        .upstream_dns
+        .trim()
+        .parse::<std::net::SocketAddr>()
+        .is_err()
+        || tuning
+            .upstream_dns_fallback
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .is_err()
+    {
+        return Err(WebError::BadRequest(
+            "upstream_dns and upstream_dns_fallback must be valid IP:port endpoints".into(),
         ));
     }
     Ok(())

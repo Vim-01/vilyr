@@ -44,19 +44,16 @@ export function AuthGate({ initialized }: { initialized: boolean }): JSX.Element
         : await api.setup(username.trim(), password);
       setCsrfToken(sess.csrf_token);
       sessionState.value = sess;
-      if (!initialized) {
-        // Persist user's initial setup language & palette before refreshAll hydrates state
-        await api
-          .updateAccess({
-            listen_addr: '0.0.0.0:18443',
-            lan_cidr: '192.168.0.0/16',
-            ui_language: currentLang.value,
-            theme_seed: themeSeed.value,
-            theme_mode: themeMode.value,
-          })
-          .catch(() => syncAccessPreference({}));
-      }
+      const prefs = {
+        ui_language: currentLang.value,
+        theme_seed: themeSeed.value,
+        theme_mode: themeMode.value,
+      };
       await refreshAll();
+      if (!initialized) {
+        // Persist user's initial setup language & palette without overwriting existing listen_addr/lan_cidr
+        await syncAccessPreference(prefs);
+      }
       startRealtime();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

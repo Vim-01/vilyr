@@ -495,7 +495,7 @@ pub struct EngineSupervisor {
     runtime_dir: PathBuf,
     logs: Arc<LogRing>,
     state: Arc<Mutex<SupervisorState>>,
-    lifecycle_lock: Mutex<()>,
+    lifecycle_lock: Arc<Mutex<()>>,
     status_tx: broadcast::Sender<CoreStatus>,
     restart_backoff: Duration,
 }
@@ -525,6 +525,7 @@ impl EngineSupervisor {
         let runtime_dir = runtime_dir.into();
         fs::create_dir_all(&runtime_dir)?;
         fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700))?;
+        reap_stale_core_pid(&runtime_dir);
         let (status_tx, _) = broadcast::channel(32);
         Ok(Self {
             runtime_dir,
@@ -539,7 +540,7 @@ impl EngineSupervisor {
                 generation: 0,
                 last_launch: None,
             })),
-            lifecycle_lock: Mutex::new(()),
+            lifecycle_lock: Arc::new(Mutex::new(())),
             status_tx,
             restart_backoff: Duration::from_secs(1),
         })
@@ -675,16 +676,18 @@ impl EngineSupervisor {
             secrets,
             engine: config.tuning.engine,
         };
-        let gen = spawn_child_into_state(
+        if let Some(gen) = spawn_child_into_state(
             &self.runtime_dir,
             &self.state,
             &self.logs,
             &self.status_tx,
             &launch,
+            None,
         )
-        .await?;
-
-        self.spawn_watchdog(gen);
+        .await?
+        {
+            self.spawn_watchdog(gen);
+        }
         Ok(())
     }
 
@@ -717,6 +720,7 @@ impl EngineSupervisor {
                 let _ = child.wait().await;
             }
         }
+        let _ = fs::remove_file(self.runtime_dir.join("core.pid"));
         let _ = self.status_tx.send(CoreStatus::Stopped);
     }
 
@@ -733,6 +737,7 @@ impl EngineSupervisor {
     fn spawn_watchdog(&self, initial_gen: u64) {
         let runtime_dir = self.runtime_dir.clone();
         let state = Arc::clone(&self.state);
+        let lifecycle_lock = Arc::clone(&self.lifecycle_lock);
         let logs = Arc::clone(&self.logs);
         let status_tx = self.status_tx.clone();
         let backoff = self.restart_backoff;
@@ -809,6 +814,7 @@ impl EngineSupervisor {
                             .await;
                         let _ = status_tx.send(CoreStatus::Starting);
                         tokio::time::sleep(backoff).await;
+                        let _life = lifecycle_lock.lock().await;
                         let still_valid = {
                             let st = state.lock().await;
                             st.generation == expected_gen
@@ -822,17 +828,21 @@ impl EngineSupervisor {
                             &logs,
                             &status_tx,
                             &launch,
+                            Some(expected_gen),
                         )
                         .await
                         {
-                            Ok(new_gen) => {
+                            Ok(Some(new_gen)) => {
                                 expected_gen = new_gen;
                             }
+                            Ok(None) => return,
                             Err(e) => {
                                 logs.push(&format!("core restart failed: {e}"), &[]).await;
                                 let mut st = state.lock().await;
-                                st.status = CoreStatus::SafeMode;
-                                let _ = status_tx.send(CoreStatus::SafeMode);
+                                if st.generation == expected_gen {
+                                    st.status = CoreStatus::SafeMode;
+                                    let _ = status_tx.send(CoreStatus::SafeMode);
+                                }
                                 return;
                             }
                         }
@@ -843,13 +853,39 @@ impl EngineSupervisor {
     }
 }
 
+fn reap_stale_core_pid(runtime_dir: &Path) {
+    let pid_path = runtime_dir.join("core.pid");
+    let Ok(raw) = fs::read_to_string(&pid_path) else {
+        return;
+    };
+    if let Ok(pid) = raw.trim().parse::<i32>() {
+        if pid > 1 {
+            let comm_path = format!("/proc/{pid}/comm");
+            if let Ok(comm) = fs::read_to_string(&comm_path) {
+                let lc = comm.trim().to_ascii_lowercase();
+                if lc.starts_with("xray") {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(pid_path);
+}
+
 async fn spawn_child_into_state(
     runtime_dir: &Path,
     state: &Arc<Mutex<SupervisorState>>,
     logs: &Arc<LogRing>,
     status_tx: &broadcast::Sender<CoreStatus>,
     launch: &LastLaunch,
-) -> Result<u64, CoreError> {
+    expected_gen: Option<u64>,
+) -> Result<Option<u64>, CoreError> {
     let cfg_path = runtime_dir.join("core.json");
     let bytes = serde_json::to_vec_pretty(&launch.rendered)?;
     atomic_write_0600(&cfg_path, &bytes)?;
@@ -861,6 +897,16 @@ async fn spawn_child_into_state(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // Ensure abrupt shuntd abort/SIGKILL terminates the supervised core so ports never stay orphaned.
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     for (k, v) in &launch.env_vars {
         cmd.env(k, v);
     }
@@ -869,6 +915,17 @@ async fn spawn_child_into_state(
         .spawn()
         .map_err(|e| CoreError::Engine(format!("spawn '{}' failed: {e}", launch.bin_path)))?;
 
+    let mut st = state.lock().await;
+    if let Some(exp) = expected_gen {
+        if st.generation != exp {
+            let _ = child.kill().await;
+            return Ok(None);
+        }
+    }
+
+    if let Some(pid) = child.id() {
+        let _ = atomic_write_0600(&runtime_dir.join("core.pid"), pid.to_string().as_bytes());
+    }
     if let Some(stdout) = child.stdout.take() {
         spawn_log_pump(stdout, Arc::clone(logs), launch.secrets.clone());
     }
@@ -876,7 +933,6 @@ async fn spawn_child_into_state(
         spawn_log_pump(stderr, Arc::clone(logs), launch.secrets.clone());
     }
 
-    let mut st = state.lock().await;
     st.generation += 1;
     st.status = CoreStatus::Running;
     st.active_engine = launch.engine;
@@ -885,7 +941,7 @@ async fn spawn_child_into_state(
     st.last_error = None;
     st.last_launch = Some(launch.clone());
     let _ = status_tx.send(CoreStatus::Running);
-    Ok(st.generation)
+    Ok(Some(st.generation))
 }
 
 fn prune_crashes(times: &mut VecDeque<Instant>) {

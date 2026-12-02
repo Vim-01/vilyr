@@ -3,7 +3,8 @@ use crate::error::WebError;
 use crate::rollback::RollbackStatusView;
 use crate::sse::SseMessage;
 use crate::state::{
-    engine_compatible_with_mode, node_compatible_with_config, validate_bin_path, AppState,
+    engine_compatible_with_mode, node_compatible_with_config, validate_bin_path, validate_tuning,
+    AppState,
 };
 use crate::telemetry::{collect_telemetry, discover_lan_devices, LanDevice, SystemTelemetry};
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
@@ -34,6 +35,26 @@ static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 fn next_id(prefix: &str) -> String {
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}_{}_{seq}", now_unix_secs())
+}
+
+async fn with_security_headers(mut resp: Response) -> Response {
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    hdrs.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    hdrs.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'",
+        ),
+    );
+    resp
 }
 
 /// Constructs the complete Axum [`Router`] with REST API, SSE stream, and optional embedded UI.
@@ -87,6 +108,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .nest("/api/v1", api)
         .fallback(serve_ui_fallback)
+        .layer(axum::middleware::map_response(with_security_headers))
         .with_state(state)
 }
 
@@ -329,6 +351,7 @@ async fn revert_activation(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, WebError> {
     let _sess = require_auth(&state, &headers, true).await?;
+    let _lock = state.mutation_lock.lock().await;
     let taken = state.rollback.lock().await.take_manual_revert();
     if let Some((prev, _)) = taken {
         state.restore_config_and_core(prev).await?;
@@ -715,6 +738,7 @@ async fn sync_subscription(
 
             cfg.nodes
                 .retain(|n| n.subscription_id.as_deref() != Some(&id));
+            let mut used_ids: HashSet<String> = cfg.nodes.iter().map(|n| n.id.clone()).collect();
             for n in &mut outcome.nodes {
                 n.subscription_id = Some(id.clone());
                 if let Some((old_id, proto, addr, port, name)) = &prev_active_sig {
@@ -725,6 +749,9 @@ async fn sync_subscription(
                     {
                         n.id = old_id.clone();
                     }
+                }
+                while !used_ids.insert(n.id.clone()) {
+                    n.id = next_id("node");
                 }
                 n.guardrail_warnings = evaluate_guardrails(n, &cfg.tuning);
             }
@@ -1062,8 +1089,10 @@ async fn update_engine_tuning(
     let _sess = require_auth(&state, &headers, true).await?;
     validate_bin_path(&tuning.xray_bin_path)?;
     validate_bin_path(&tuning.xray_rust_bin_path)?;
+    validate_tuning(&tuning)?;
     let _lock = state.mutation_lock.lock().await;
-    let mut cfg = state.config.read().await.clone();
+    let prev_cfg = state.config.read().await.clone();
+    let mut cfg = prev_cfg.clone();
     cfg.tuning = tuning.clone();
     for node in &mut cfg.nodes {
         node.guardrail_warnings = evaluate_guardrails(node, &cfg.tuning);
@@ -1079,7 +1108,10 @@ async fn update_engine_tuning(
             .start_or_restart(&cfg, mode, state.dry_run_core_on_switch)
             .await?;
     }
-    state.commit_config_and_routing(cfg).await?;
+    if let Err(err) = state.commit_config_and_routing(cfg).await {
+        let _ = state.restore_config_and_core(prev_cfg).await;
+        return Err(err);
+    }
     Ok(Json(tuning))
 }
 
@@ -1125,6 +1157,7 @@ async fn update_sysctl(
     Json(req): Json<UpdateSysctlReq>,
 ) -> Result<Json<SysctlState>, WebError> {
     let _sess = require_auth(&state, &headers, true).await?;
+    let _lock = state.mutation_lock.lock().await;
     let sys_state = {
         let mut mgr = state.sysctl.lock().await;
         if req.low_ram_sysctl {
@@ -1203,6 +1236,19 @@ async fn import_config(
     Json(req): Json<ImportConfigReq>,
 ) -> Result<Json<AppConfig>, WebError> {
     let _sess = require_auth(&state, &headers, true).await?;
+    let preflight: AppConfig = serde_json::from_str(&req.config_json)
+        .map_err(|e| WebError::BadRequest(format!("invalid config_json: {e}")))?;
+    validate_bin_path(&preflight.tuning.xray_bin_path)?;
+    validate_bin_path(&preflight.tuning.xray_rust_bin_path)?;
+    validate_tuning(&preflight.tuning)?;
+    if let Some(active) = preflight.active_node() {
+        node_compatible_with_config(active, &preflight)?;
+    }
+    engine_compatible_with_mode(
+        preflight.tuning.engine,
+        state.effective_tproxy_mode(&preflight),
+    )?;
+
     let _lock = state.mutation_lock.lock().await;
     state.rollback.lock().await.confirm();
     let existing = state.config.read().await.clone();
@@ -1221,6 +1267,7 @@ async fn update_access(
     Json(access): Json<AccessSettings>,
 ) -> Result<Json<AccessSettings>, WebError> {
     let _sess = require_auth(&state, &headers, true).await?;
+    let _lock = state.mutation_lock.lock().await;
     let mut cfg = state.config.read().await.clone();
     cfg.access = access.clone();
     state.store.save(&cfg)?;
@@ -2005,6 +2052,60 @@ mod tests {
         let sw_resp = app.oneshot(sw_req).await.expect("oneshot");
         assert_eq!(sw_resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(st.config.read().await.tuning.engine, EngineKind::XrayCore);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn import_config_rejects_arbitrary_binary_paths() {
+        let (st, dir) = test_state_tproxy("import_bin_guard");
+        let app = build_router(st.clone());
+
+        let mut lan_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/setup")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"username":"admin","password":"strongpassword1"}"#,
+            ))
+            .expect("req");
+        lan_req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:40000".parse::<SocketAddr>().expect("sa"),
+        ));
+        let setup_resp = app.clone().oneshot(lan_req).await.expect("oneshot");
+        let cookie = setup_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("cookie")
+            .to_str()
+            .expect("str")
+            .split(';')
+            .next()
+            .expect("kv")
+            .to_string();
+        let csrf = body_json(setup_resp).await["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .to_string();
+
+        for bad_bin in ["/bin/sh", "/usr/bin/python3", "/tmp/evil/xray"] {
+            let mut bad_cfg = st.config.read().await.clone();
+            bad_cfg.tuning.xray_bin_path = bad_bin.into();
+            let payload = serde_json::json!({
+                "config_json": serde_json::to_string(&bad_cfg).expect("ser")
+            });
+            let imp_req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/system/import")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&payload).expect("vec")))
+                .expect("req");
+            let resp = app.clone().oneshot(imp_req).await.expect("oneshot");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bin={bad_bin}");
+        }
+        assert_eq!(st.config.read().await.tuning.xray_bin_path, "/usr/bin/xray");
 
         let _ = std::fs::remove_dir_all(dir);
     }

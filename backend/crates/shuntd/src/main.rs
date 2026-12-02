@@ -108,9 +108,12 @@ async fn run_daemon(opts: clap_free_args::DaemonOpts) -> Result<(), Box<dyn std:
         warn!("failed to write PID file '{}': {e}", pid_path.display());
     }
 
-    // Bind DNS forwarder first so intercepted DNS queries never hit a closed socket
+    // Bind DNS forwarder dual-stack ([::]:port with IPV6_V6ONLY=0) so both IPv4 & IPv6 DNS queries succeed
     let dns_handle = if !opts.no_dns && cfg_now.tuning.dns_listen_port > 0 {
-        let dns_addr: SocketAddr = format!("0.0.0.0:{}", cfg_now.tuning.dns_listen_port).parse()?;
+        let dns_addr = SocketAddr::from((
+            std::net::Ipv6Addr::UNSPECIFIED,
+            cfg_now.tuning.dns_listen_port,
+        ));
         match start_dns_forwarder(
             dns_addr,
             Arc::clone(&state.routing),
