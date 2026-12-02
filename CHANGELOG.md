@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.4] - 2026-12-02
+
+### Fixed
+- **Critical**: Moved Redirect-mode UDP/QUIC `reject` rules out of `hook prerouting` (`block_filter`) into a dedicated `hook forward priority filter - 5` chain (`redirect_udp_guard`) so Linux kernels with `panic_on_oops=1` (e.g. AX3000T `6.12.112`) never hit a pre-routing null `skb_dst` Oops inside `nf_send_unreach` when browsers/apps send HTTP/3 or Discord UDP traffic.
+
 ## [0.1.3] - 2026-12-02
 
 ### Fixed

@@ -294,38 +294,45 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
     let need_udp_guard = !use_tproxy
         && (params.preset != RoutingPreset::DirectOnly || !params.proxy_all_macs.is_empty());
 
-    // Dedicated filter chain before NAT/TPROXY: drops explicitly blocked CIDRs and
-    // rejects non-DNS UDP in Redirect mode so QUIC/HTTP3/WebRTC fall back to proxied TCP instead of leaking direct.
-    if !params.block_v4_cidrs.is_empty() || !params.block_v6_cidrs.is_empty() || need_udp_guard {
+    // Prerouting blocklist chain only drops explicitly blocked CIDRs (never use `reject` in prerouting,
+    // because Linux kernels without skb_dst before routing lookup can panic inside nf_send_unreach).
+    if !params.block_v4_cidrs.is_empty() || !params.block_v6_cidrs.is_empty() {
         out.push_str(
             "    chain block_filter {\n        type filter hook prerouting priority -155; policy accept;\n",
         );
         out.push_str("        ip daddr @block_v4 drop\n");
         out.push_str("        ip6 daddr @block_v6 drop\n");
-        if need_udp_guard {
-            out.push_str("        meta mark 0xff return\n");
-            out.push_str("        meta l4proto != udp return\n");
-            out.push_str("        udp dport 53 return\n");
-            out.push_str("        ip daddr @vps_endpoints_v4 return\n");
-            out.push_str("        ip6 daddr @vps_endpoints_v6 return\n");
-            out.push_str("        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return\n");
-            out.push_str("        ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return\n");
-            out.push_str("        ether saddr @bypass_macs return\n");
-            out.push_str("        ip daddr @direct_v4 return\n");
-            out.push_str("        ip6 daddr @direct_v6 return\n");
-            out.push_str("        ether saddr @proxy_all_macs reject\n");
-            match params.preset {
-                RoutingPreset::AllProxy => {
-                    out.push_str("        reject\n");
-                }
-                RoutingPreset::SelectiveRefilter | RoutingPreset::BypassRu => {
-                    out.push_str("        ip daddr @proxy_v4 reject\n");
-                    out.push_str("        ip6 daddr @proxy_v6 reject\n");
-                    out.push_str("        ip daddr @static_cidr_v4 reject\n");
-                    out.push_str("        ip6 daddr @static_cidr_v6 reject\n");
-                }
-                RoutingPreset::DirectOnly => {}
+        out.push_str("    }\n");
+    }
+
+    // Redirect-mode UDP/QUIC leak guard MUST live in `hook forward` (after ip_route_input allocates skb_dst),
+    // safely rejecting proxied non-DNS UDP with ICMP Port Unreachable so HTTP/3 & WebRTC fall back to proxied TCP.
+    if need_udp_guard {
+        out.push_str(
+            "    chain redirect_udp_guard {\n        type filter hook forward priority filter - 5; policy accept;\n",
+        );
+        out.push_str("        meta mark 0xff return\n");
+        out.push_str("        meta l4proto != udp return\n");
+        out.push_str("        udp dport 53 return\n");
+        out.push_str("        ip daddr @vps_endpoints_v4 return\n");
+        out.push_str("        ip6 daddr @vps_endpoints_v6 return\n");
+        out.push_str("        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return\n");
+        out.push_str("        ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return\n");
+        out.push_str("        ether saddr @bypass_macs return\n");
+        out.push_str("        ip daddr @direct_v4 return\n");
+        out.push_str("        ip6 daddr @direct_v6 return\n");
+        out.push_str("        ether saddr @proxy_all_macs reject\n");
+        match params.preset {
+            RoutingPreset::AllProxy => {
+                out.push_str("        reject\n");
             }
+            RoutingPreset::SelectiveRefilter | RoutingPreset::BypassRu => {
+                out.push_str("        ip daddr @proxy_v4 reject\n");
+                out.push_str("        ip6 daddr @proxy_v6 reject\n");
+                out.push_str("        ip daddr @static_cidr_v4 reject\n");
+                out.push_str("        ip6 daddr @static_cidr_v6 reject\n");
+            }
+            RoutingPreset::DirectOnly => {}
         }
         out.push_str("    }\n");
     }
@@ -740,6 +747,9 @@ mod tests {
         cfg.routing.custom_rules.clear();
         let params = build_nft_params(&cfg, TproxyMode::Redirect, "").expect("params");
         let script = render_vilyr_ruleset(&params).expect("render");
+        assert!(script.contains("chain redirect_udp_guard"));
+        assert!(script.contains("type filter hook forward priority filter - 5"));
+        assert!(!script.contains("chain block_filter"));
         assert!(script.contains("meta l4proto != udp return"));
         assert!(script.contains("udp dport 53 return"));
         assert!(script.contains("reject\n"));
