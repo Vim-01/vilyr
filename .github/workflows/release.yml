@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build embedded Material You frontend
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+          pnpm run build
+
+      - name: Refresh rust-embed input timestamp
+        run: touch backend/crates/vilyr-web/src/routes.rs
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build x86_64 Linux binary
+        working-directory: backend
+        run: cargo build --release --locked --features embed-ui -p vilyrd
+
+      - name: Cross-compile aarch64-musl binary
+        run: |
+          mkdir -p "$PWD/.musl-target"
+          docker run --rm \
+            -e RUSTUP_TOOLCHAIN=stable \
+            -v "$PWD:/work" \
+            -v "$PWD/.musl-target:/musl_target" \
+            -w /work/backend \
+            messense/rust-musl-cross:aarch64-musl \
+            cargo build --release --locked --target aarch64-unknown-linux-musl --target-dir /musl_target --features embed-ui -p vilyrd
+
+      - name: Stage release artifacts and checksums
+        run: |
+          mkdir -p dist-release
+          cp backend/target/release/vilyrd dist-release/vilyrd-linux-x86_64
+          cp .musl-target/aarch64-unknown-linux-musl/release/vilyrd dist-release/vilyrd-linux-aarch64-musl
+          cp deploy/openwrt/vilyrd.init dist-release/vilyrd.init
+          (cd dist-release && sha256sum vilyrd-linux-aarch64-musl vilyrd-linux-x86_64 vilyrd.init > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-release/*

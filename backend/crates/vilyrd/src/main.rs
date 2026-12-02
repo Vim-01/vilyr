@@ -76,6 +76,7 @@ async fn main() {
             }
         },
         Ok(CliCommand::Help) => print_usage(),
+        Ok(CliCommand::Version) => println!("vilyrd {}", env!("CARGO_PKG_VERSION")),
         Err(msg) => {
             eprintln!("argument error: {msg}");
             print_usage();
@@ -449,6 +450,7 @@ fn print_usage() {
         "Vilyr — Edge Selective Router\n\n\
          Usage:\n  \
            vilyrd [--state-dir DIR] [--listen HOST:PORT] [--dry-run-nft] [--no-dns]\n  \
+           vilyrd --version\n  \
            vilyrctl status [--state-dir DIR]\n  \
            vilyrctl bypass <on|off> [--state-dir DIR]\n  \
            vilyrctl trace <domain-or-ip> [--mac MAC] [--state-dir DIR]\n  \
@@ -489,6 +491,7 @@ mod clap_free_args {
             uri: String,
         },
         Help,
+        Version,
     }
 
     pub fn parse_args(args: &[String]) -> Result<CliCommand, String> {
@@ -513,6 +516,9 @@ mod clap_free_args {
 
         if rest.iter().any(|a| a == "-h" || a == "--help") {
             return Ok(CliCommand::Help);
+        }
+        if rest.iter().any(|a| a == "-V" || a == "--version") {
+            return Ok(CliCommand::Version);
         }
 
         let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
@@ -638,5 +644,17 @@ mod tests {
             }
             _ => panic!("expected Trace"),
         }
+
+        let ver_daemon = vec!["vilyrd".into(), "--version".into()];
+        assert!(matches!(
+            parse_args(&ver_daemon).expect("--version"),
+            CliCommand::Version
+        ));
+
+        let ver_ctl = vec!["vilyrctl".into(), "-V".into()];
+        assert!(matches!(
+            parse_args(&ver_ctl).expect("-V"),
+            CliCommand::Version
+        ));
     }
 }
