@@ -361,6 +361,27 @@ export function EngineView(): JSX.Element {
                 />
               </div>
             </div>
+            <div
+              className="row-between"
+              style={{
+                background: 'var(--md-surface-low)',
+                padding: '12px 14px',
+                borderRadius: '14px',
+                margin: '12px 0 14px',
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700 }}>{t('blockClientDohDot')}</div>
+                <div className="muted" style={{ fontSize: '0.8rem' }}>
+                  {t('blockClientDohDotDesc')}
+                </div>
+              </div>
+              <M3Switch
+                checked={Boolean(tuningDraft.block_client_doh_dot)}
+                label={t('blockClientDohDot')}
+                onChange={(checked) => setTuningDraft({ ...tuningDraft, block_client_doh_dot: checked })}
+              />
+            </div>
             <RippleButton type="submit" loading={busy} variant="filled" size="sm">
               {t('applyTuning')}
             </RippleButton>

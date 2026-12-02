@@ -170,6 +170,7 @@ export interface EngineTuning {
   upstream_dns_fallback: string;
   tproxy_mode: TproxyMode;
   low_ram_sysctl: boolean;
+  block_client_doh_dot: boolean;
 }
 
 export interface AccessSettings {

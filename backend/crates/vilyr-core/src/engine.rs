@@ -1,12 +1,12 @@
 use crate::config::{
-    atomic_write_0600, AppConfig, CoreStatus, EngineKind, NodeConfig, ProtocolKind, TproxyMode,
-    TransportKind, XhttpExtra, XhttpMode,
+    atomic_write_0600, AppConfig, CoreStatus, EngineKind, NodeConfig, ProtocolKind, RoutingPreset,
+    RuleAction, RuleKind, TproxyMode, TransportKind, XhttpExtra, XhttpMode,
 };
 use crate::error::CoreError;
 use crate::secret::redact_log_line;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -90,6 +90,157 @@ pub struct SupervisorSnapshot {
     pub uptime_secs: Option<u64>,
     pub crash_count_60s: usize,
     pub last_error: Option<String>,
+}
+
+fn normalize_sni_domain(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_start_matches("*.").trim_matches('.');
+    if s.is_empty()
+        || s.len() > 253
+        || s.split('.').any(str::is_empty)
+        || s.contains(char::is_whitespace)
+        || s.contains('/')
+        || s.contains(':')
+        || s.contains('*')
+    {
+        return None;
+    }
+    Some(s.to_ascii_lowercase())
+}
+
+fn action_rank(a: RuleAction) -> u8 {
+    match a {
+        RuleAction::Block => 0,
+        RuleAction::Proxy => 1,
+        RuleAction::Direct => 2,
+    }
+}
+
+fn action_outbound_tag(a: RuleAction) -> &'static str {
+    match a {
+        RuleAction::Block => "block",
+        RuleAction::Proxy => "proxy",
+        RuleAction::Direct => "direct",
+    }
+}
+
+/// Builds Xray's `routing` section matching custom domain specificity (`DomainTrie` semantics)
+/// and `BypassRu` `.ru` / `.xn--p1ai` SNI direct bypass, strictly scoped to `redir-in`
+/// so local `socks-in` probes always traverse the proxy outbound.
+pub fn build_xray_routing(config: &AppConfig) -> Value {
+    struct SniCandidate {
+        is_suffix: bool,
+        label_count: usize,
+        norm_len: usize,
+        rank: u8,
+        action: RuleAction,
+        norm: String,
+    }
+
+    let mut dedup_map: HashMap<(bool, String), RuleAction> = HashMap::new();
+    for rule in &config.routing.custom_rules {
+        if !matches!(rule.kind, RuleKind::DomainExact | RuleKind::DomainSuffix) {
+            continue;
+        }
+        let Some(norm) = normalize_sni_domain(&rule.pattern) else {
+            continue;
+        };
+        let is_suffix = rule.kind == RuleKind::DomainSuffix;
+        // Last-rule-wins matches `DomainTrie::insert` semantics for duplicate patterns.
+        dedup_map.insert((is_suffix, norm), rule.action);
+    }
+
+    let mut candidates: Vec<SniCandidate> = dedup_map
+        .into_iter()
+        .map(|((is_suffix, norm), action)| SniCandidate {
+            is_suffix,
+            label_count: norm.split('.').count(),
+            norm_len: norm.len(),
+            rank: action_rank(action),
+            action,
+            norm,
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| {
+        (
+            a.is_suffix,
+            std::cmp::Reverse(a.label_count),
+            std::cmp::Reverse(a.norm_len),
+            a.rank,
+            &a.norm,
+        )
+            .cmp(&(
+                b.is_suffix,
+                std::cmp::Reverse(b.label_count),
+                std::cmp::Reverse(b.norm_len),
+                b.rank,
+                &b.norm,
+            ))
+    });
+
+    let deduped: Vec<(RuleAction, String)> = candidates
+        .into_iter()
+        .map(|c| {
+            let entry = if c.is_suffix {
+                format!("domain:{}", c.norm)
+            } else {
+                format!("full:{}", c.norm)
+            };
+            (c.action, entry)
+        })
+        .collect();
+
+    let mut rules: Vec<Value> = Vec::new();
+    let mut cur_group: Option<(RuleAction, Vec<String>)> = None;
+    for (action, entry) in deduped {
+        match cur_group {
+            Some((cur_action, ref mut list)) if cur_action == action => {
+                list.push(entry);
+            }
+            Some((cur_action, list)) => {
+                rules.push(json!({
+                    "type": "field",
+                    "inboundTag": ["redir-in"],
+                    "domain": list,
+                    "outboundTag": action_outbound_tag(cur_action)
+                }));
+                cur_group = Some((action, vec![entry]));
+            }
+            None => {
+                cur_group = Some((action, vec![entry]));
+            }
+        }
+    }
+    if let Some((cur_action, list)) = cur_group {
+        if !list.is_empty() {
+            rules.push(json!({
+                "type": "field",
+                "inboundTag": ["redir-in"],
+                "domain": list,
+                "outboundTag": action_outbound_tag(cur_action)
+            }));
+        }
+    }
+
+    if config.routing.preset == RoutingPreset::BypassRu {
+        rules.push(json!({
+            "type": "field",
+            "inboundTag": ["redir-in"],
+            "domain": ["domain:ru", "domain:xn--p1ai"],
+            "outboundTag": "direct"
+        }));
+    }
+
+    rules.push(json!({
+        "type": "field",
+        "inboundTag": ["redir-in", "socks-in"],
+        "outboundTag": "proxy"
+    }));
+
+    json!({
+        "domainStrategy": "AsIs",
+        "rules": rules
+    })
 }
 
 /// Renders a minimal, zero-`.dat` core JSON configuration for Xray-core or xray-rust.
@@ -181,16 +332,7 @@ pub fn render_core_config(
                 "protocol": "blackhole"
             }
         ],
-        "routing": {
-            "domainStrategy": "AsIs",
-            "rules": [
-                {
-                    "type": "field",
-                    "inboundTag": ["redir-in", "socks-in"],
-                    "outboundTag": "proxy"
-                }
-            ]
-        }
+        "routing": build_xray_routing(config)
     }))
 }
 
@@ -1174,6 +1316,118 @@ mod tests {
             rs_tproxy["inbounds"][0]["streamSettings"]["sockopt"]["tproxy"],
             "tproxy"
         );
+    }
+
+    #[test]
+    fn builds_sni_routing_with_trie_specificity_and_bypass_ru_direct() {
+        let mut cfg = AppConfig::default();
+        cfg.routing.preset = RoutingPreset::BypassRu;
+        cfg.routing.custom_rules = vec![
+            crate::config::CustomRule {
+                id: "r1".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "*.Example.COM.".into(),
+                action: RuleAction::Proxy,
+                comment: None,
+            },
+            crate::config::CustomRule {
+                id: "r2".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "sub.example.com".into(),
+                action: RuleAction::Direct,
+                comment: None,
+            },
+            crate::config::CustomRule {
+                id: "r3".into(),
+                kind: RuleKind::DomainExact,
+                pattern: "api.sub.example.com".into(),
+                action: RuleAction::Block,
+                comment: None,
+            },
+            crate::config::CustomRule {
+                id: "r4".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: "blocked-in-ru.ru".into(),
+                action: RuleAction::Proxy,
+                comment: None,
+            },
+            crate::config::CustomRule {
+                id: "r5".into(),
+                kind: RuleKind::Cidr,
+                pattern: "1.1.1.0/24".into(),
+                action: RuleAction::Direct,
+                comment: None,
+            },
+        ];
+
+        let routing = build_xray_routing(&cfg);
+        let rules = routing["rules"].as_array().expect("rules array");
+        // Exact rule (api.sub.example.com) first -> block
+        assert_eq!(rules[0]["outboundTag"], "block");
+        assert_eq!(rules[0]["domain"], json!(["full:api.sub.example.com"]));
+        assert_eq!(rules[0]["inboundTag"], json!(["redir-in"]));
+        // 3-label suffixes follow before 2-label example.com (matches DomainTrie!)
+        assert_eq!(rules[1]["outboundTag"], "direct");
+        assert_eq!(rules[1]["domain"], json!(["domain:sub.example.com"]));
+        assert_eq!(rules[2]["outboundTag"], "proxy");
+        assert_eq!(
+            rules[2]["domain"],
+            json!(["domain:blocked-in-ru.ru", "domain:example.com"])
+        );
+        // BypassRu auto direct comes AFTER custom rules
+        assert_eq!(rules[3]["outboundTag"], "direct");
+        assert_eq!(rules[3]["domain"], json!(["domain:ru", "domain:xn--p1ai"]));
+        // Catch-all covers both redir-in and socks-in
+        assert_eq!(rules[4]["outboundTag"], "proxy");
+        assert_eq!(rules[4]["inboundTag"], json!(["redir-in", "socks-in"]));
+
+        // SelectiveRefilter does NOT emit automatic domain:ru -> direct
+        cfg.routing.preset = RoutingPreset::SelectiveRefilter;
+        let sel = build_xray_routing(&cfg);
+        let sel_str = sel.to_string();
+        assert!(!sel_str.contains("\"domain:ru\""));
+        assert!(sel_str.contains("domain:example.com"));
+
+        // Duplicate (DomainExact, "dup.example.com") uses last-rule-wins, and >253-char / empty-label
+        // patterns are ignored just like DomainTrie::normalize_domain.
+        let overlong = format!("{}.com", "a".repeat(251));
+        cfg.routing.custom_rules = vec![
+            crate::config::CustomRule {
+                id: "d1".into(),
+                kind: RuleKind::DomainExact,
+                pattern: "dup.example.com".into(),
+                action: RuleAction::Direct,
+                comment: None,
+            },
+            crate::config::CustomRule {
+                id: "d2".into(),
+                kind: RuleKind::DomainExact,
+                pattern: "DUP.EXAMPLE.COM".into(),
+                action: RuleAction::Proxy,
+                comment: None,
+            },
+            crate::config::CustomRule {
+                id: "bad1".into(),
+                kind: RuleKind::DomainSuffix,
+                pattern: overlong,
+                action: RuleAction::Direct,
+                comment: None,
+            },
+            crate::config::CustomRule {
+                id: "bad2".into(),
+                kind: RuleKind::DomainExact,
+                pattern: "a..b.com".into(),
+                action: RuleAction::Block,
+                comment: None,
+            },
+        ];
+        let dup_routing = build_xray_routing(&cfg);
+        let dup_rules = dup_routing["rules"].as_array().expect("dup rules");
+        assert_eq!(dup_rules.len(), 2);
+        assert_eq!(dup_rules[0]["outboundTag"], "proxy");
+        assert_eq!(dup_rules[0]["domain"], json!(["full:dup.example.com"]));
+        assert_eq!(dup_rules[1]["outboundTag"], "proxy");
+        assert_eq!(dup_rules[1]["inboundTag"], json!(["redir-in", "socks-in"]));
     }
 
     #[tokio::test]

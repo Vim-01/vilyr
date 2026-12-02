@@ -340,6 +340,43 @@ impl KernelCapabilities {
     }
 }
 
+pub(crate) const PROXY_IP_TTL_MIN_SECS: u32 = 1800;
+pub(crate) const PROXY_IP_TTL_MAX_SECS: u32 = 43_200;
+
+pub(crate) const DOH_RESOLVER_V4: &[&str] = &[
+    "1.1.1.1",
+    "1.0.0.1",
+    "104.16.248.249",
+    "104.16.249.249",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+    "149.112.112.112",
+    "94.140.14.14",
+    "94.140.15.15",
+    "208.67.222.222",
+    "208.67.220.220",
+    "45.90.28.0",
+    "45.90.30.0",
+];
+
+pub(crate) const DOH_RESOLVER_V6: &[&str] = &[
+    "2606:4700:4700::1111",
+    "2606:4700:4700::1001",
+    "2606:4700::6810:f8f9",
+    "2606:4700::6810:f9f9",
+    "2001:4860:4860::8888",
+    "2001:4860:4860::8844",
+    "2620:fe::fe",
+    "2620:fe::9",
+    "2a10:50c0::ad1:ff",
+    "2a10:50c0::ad2:ff",
+    "2620:119:35::35",
+    "2620:119:53::53",
+    "2a07:a8c0::",
+    "2a07:a8c1::",
+];
+
 /// Parameters required to render standalone `table inet vilyr` or iptables/ipset rules.
 #[derive(Debug, Clone)]
 pub struct NftRenderParams {
@@ -351,6 +388,7 @@ pub struct NftRenderParams {
     pub dns_intercept: bool,
     pub use_fib_guard: bool,
     pub flush_dynamic_sets: bool,
+    pub block_client_doh_dot: bool,
     pub vps_endpoints: Vec<IpAddr>,
     pub static_proxy_v4_cidrs: Vec<String>,
     pub static_proxy_v6_cidrs: Vec<String>,
@@ -438,6 +476,7 @@ pub fn build_nft_params(
         dns_intercept: cfg.tuning.dns_listen_port > 0,
         use_fib_guard: true,
         flush_dynamic_sets: true,
+        block_client_doh_dot: cfg.tuning.block_client_doh_dot,
         vps_endpoints,
         static_proxy_v4_cidrs: proxy_v4,
         static_proxy_v6_cidrs: proxy_v6,
@@ -544,6 +583,17 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
     }
     out.push_str("    }\n");
 
+    if params.block_client_doh_dot {
+        out.push_str(&format!(
+            "    set doh_v4 {{\n        type ipv4_addr\n        elements = {{ {} }}\n    }}\n",
+            DOH_RESOLVER_V4.join(", ")
+        ));
+        out.push_str(&format!(
+            "    set doh_v6 {{\n        type ipv6_addr\n        elements = {{ {} }}\n    }}\n",
+            DOH_RESOLVER_V6.join(", ")
+        ));
+    }
+
     let use_tproxy = params.mode == TproxyMode::Tproxy;
     let need_udp_guard = !use_tproxy
         && (params.preset != RoutingPreset::DirectOnly || !params.proxy_all_macs.is_empty());
@@ -591,6 +641,27 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
         out.push_str("    }\n");
     }
 
+    // LAN client DoT/DoH anti-bypass guard MUST live in `hook forward` (never `prerouting`, avoiding null
+    // skb_dst in nf_send_unreach, and leaving router-originated OUTPUT queries unaffected).
+    if params.block_client_doh_dot {
+        out.push_str(
+            "    chain doh_dot_guard {\n        type filter hook forward priority filter - 6; policy accept;\n",
+        );
+        out.push_str("        meta mark 0xff return\n");
+        out.push_str("        iifname \"lo\" return\n");
+        out.push_str("        ip daddr @vps_endpoints_v4 return\n");
+        out.push_str("        ip6 daddr @vps_endpoints_v6 return\n");
+        out.push_str("        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return\n");
+        out.push_str("        ip6 daddr { ::1/128, fc00::/7, fe80::/10, ff00::/8 } return\n");
+        out.push_str("        ether saddr @bypass_macs return\n");
+        out.push_str("        ip daddr @direct_v4 return\n");
+        out.push_str("        ip6 daddr @direct_v6 return\n");
+        out.push_str("        meta l4proto { tcp, udp } th dport 853 reject\n");
+        out.push_str("        ip daddr @doh_v4 meta l4proto { tcp, udp } th dport 443 reject\n");
+        out.push_str("        ip6 daddr @doh_v6 meta l4proto { tcp, udp } th dport 443 reject\n");
+        out.push_str("    }\n");
+    }
+
     // DNS interception runs in nat prerouting BEFORE RFC1918 return so LAN->router:53 queries are captured
     if params.dns_intercept {
         out.push_str(
@@ -635,6 +706,13 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
     out.push_str("        ether saddr @bypass_macs return\n");
     out.push_str("        ip daddr @direct_v4 return\n");
     out.push_str("        ip6 daddr @direct_v6 return\n");
+    if params.block_client_doh_dot {
+        // Let LAN client DoT (:853) and public DoH (:443) fall through to `doh_dot_guard` in forward
+        // before `socket transparent 1` or TPROXY/Redirect steals them (especially in AllProxy/BypassRu).
+        out.push_str("        meta l4proto { tcp, udp } th dport 853 return\n");
+        out.push_str("        ip daddr @doh_v4 meta l4proto { tcp, udp } th dport 443 return\n");
+        out.push_str("        ip6 daddr @doh_v6 meta l4proto { tcp, udp } th dport 443 return\n");
+    }
 
     if use_tproxy {
         out.push_str(
@@ -705,7 +783,7 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
 
 /// Renders an incremental `nft add element` command for dynamically resolved DNS answers.
 pub fn render_add_proxy_ips_script(v4: &[IpAddr], v6: &[IpAddr], ttl_secs: u32) -> Option<String> {
-    let clamped_ttl = ttl_secs.clamp(1800, 7200);
+    let clamped_ttl = ttl_secs.clamp(PROXY_IP_TTL_MIN_SECS, PROXY_IP_TTL_MAX_SECS);
     let mut cmds = String::new();
 
     let v4_elems: Vec<String> = v4
@@ -832,7 +910,7 @@ pub fn build_newsetelem_batch(
         return None;
     }
 
-    let clamped_ttl = ttl_secs.clamp(1800, 7200);
+    let clamped_ttl = ttl_secs.clamp(PROXY_IP_TTL_MIN_SECS, PROXY_IP_TTL_MAX_SECS);
     let timeout_ms_be = (u64::from(clamped_ttl) * 1000).to_be_bytes();
 
     let mut buf = Vec::with_capacity(512 + (v4.len() + v6.len()) * 40);
@@ -1364,6 +1442,7 @@ mod tests {
             redir_port: 12345,
             dns_listen_port: 5353,
             dns_intercept: true,
+            block_client_doh_dot: false,
             use_fib_guard: true,
             flush_dynamic_sets: true,
             vps_endpoints: vec!["203.0.113.10".parse().expect("ip")],
@@ -1559,9 +1638,42 @@ mod tests {
         assert!(buf.windows(b"proxy_v4\0".len()).any(|w| w == b"proxy_v4\0"));
         assert!(buf.windows(b"proxy_v6\0".len()).any(|w| w == b"proxy_v6\0"));
 
-        // >128 IPs split into multiple NFT_MSG_NEWSETELEM messages
+        // >128 IPs split into multiple NFT_MSG_NEWSETELEM messages, and high TTL clamps to 43200s
         let many: Vec<Ipv4Addr> = (0..130u8).map(|i| Ipv4Addr::new(198, 51, 100, i)).collect();
-        let (_, many_acks) = build_newsetelem_batch(&many, &[], 3600).expect("many");
+        let (max_buf, many_acks) = build_newsetelem_batch(&many, &[], 999_999).expect("many");
         assert_eq!(many_acks, vec![2, 3]);
+        let max_ms_be = (43_200u64 * 1000).to_be_bytes();
+        assert!(max_buf.windows(8).any(|w| w == max_ms_be));
+        let cli_max =
+            render_add_proxy_ips_script(&[IpAddr::V4(many[0])], &[], 999_999).expect("cli max");
+        assert!(cli_max.contains("timeout 43200s"));
+    }
+
+    #[test]
+    fn renders_doh_dot_forward_guard_when_enabled_and_preserves_order() {
+        let mut cfg = AppConfig::default();
+        cfg.routing.preset = RoutingPreset::AllProxy;
+        cfg.tuning.block_client_doh_dot = true;
+
+        let params = build_nft_params(&cfg, TproxyMode::Tproxy, "").expect("params");
+        assert!(params.block_client_doh_dot);
+
+        let script = render_vilyr_ruleset(&params).expect("render");
+        assert!(script.contains("set doh_v4"));
+        assert!(script.contains("set doh_v6"));
+        assert!(script.contains("1.1.1.1"));
+        assert!(script.contains("2606:4700:4700::1111"));
+        assert!(script.contains("chain doh_dot_guard"));
+        assert!(script.contains("meta l4proto { tcp, udp } th dport 853 reject"));
+        assert!(script.contains("ip daddr @doh_v4 meta l4proto { tcp, udp } th dport 443 reject"));
+
+        // Early return in prerouting must precede `socket transparent 1` so AllProxy does not hijack DoT/DoH
+        let ret_pos = script
+            .find("meta l4proto { tcp, udp } th dport 853 return")
+            .expect("prerouting dot return");
+        let transp_pos = script
+            .find("socket transparent 1")
+            .expect("socket transparent");
+        assert!(ret_pos < transp_pos);
     }
 }

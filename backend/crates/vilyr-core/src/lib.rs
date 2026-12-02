@@ -13,8 +13,8 @@ pub use config::{
     XmuxSettings,
 };
 pub use engine::{
-    build_engine_env, dry_run_args, engine_binary_path, render_core_config, EngineSupervisor,
-    LogRing, SupervisorSnapshot,
+    build_engine_env, build_xray_routing, dry_run_args, engine_binary_path, render_core_config,
+    EngineSupervisor, LogRing, SupervisorSnapshot,
 };
 pub use error::CoreError;
 pub use fetch::{

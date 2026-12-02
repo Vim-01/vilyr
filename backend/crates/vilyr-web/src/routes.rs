@@ -24,15 +24,15 @@ use std::time::Duration;
 use tokio_stream::wrappers::ReceiverStream;
 use vilyr_core::config::now_unix_secs;
 use vilyr_core::{
-    build_engine_env, engine_binary_path, evaluate_guardrails, fetch_text_limited,
-    mask_url_secrets, parse_subscription_payload, probe_tcp_latency, probe_url_via_socks5,
-    redact_log_line, render_core_config, validate_node, AccessSettings, AppConfig, CoreStatus,
-    CustomRule, DeviceMode, DeviceRule, EngineKind, EngineTuning, NodeConfig, ProxyProbeResult,
-    RoutingConfig, RoutingPreset, RuleAction, RuleKind, SnapshotMeta, SubscriptionConfig,
-    SupervisorSnapshot, TproxyMode,
+    build_engine_env, build_xray_routing, engine_binary_path, evaluate_guardrails,
+    fetch_text_limited, mask_url_secrets, parse_subscription_payload, probe_tcp_latency,
+    probe_url_via_socks5, redact_log_line, render_core_config, validate_node, AccessSettings,
+    AppConfig, CoreStatus, CustomRule, DeviceMode, DeviceRule, EngineKind, EngineTuning,
+    NodeConfig, ProxyProbeResult, RoutingConfig, RoutingPreset, RuleAction, RuleKind, SnapshotMeta,
+    SubscriptionConfig, SupervisorSnapshot, TproxyMode,
 };
 use vilyr_routing::{
-    is_valid_mac, FirewallBackend, KernelCapabilities, RouteTraceResult, SysctlState,
+    is_valid_mac, FirewallBackend, KernelCapabilities, RouteTraceResult, RoutingState, SysctlState,
 };
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1001,6 +1001,36 @@ struct UpdatePresetReq {
     preset: RoutingPreset,
 }
 
+async fn commit_routing_mutation(
+    state: &AppState,
+    prev_cfg: AppConfig,
+    cfg: AppConfig,
+) -> Result<(), WebError> {
+    // Validate custom rules/CIDRs before touching the running core so typos fail fast with zero disruption.
+    RoutingState::from_config(&cfg, "", "")?;
+
+    let routing_changed = build_xray_routing(&prev_cfg) != build_xray_routing(&cfg);
+    let mut core_restarted = false;
+    if routing_changed && !cfg.bypass_enabled && cfg.active_node().is_some() {
+        let sup = state.supervisor.snapshot().await;
+        if matches!(sup.status, CoreStatus::Running | CoreStatus::Starting) {
+            let mode = state.effective_tproxy_mode(&cfg);
+            state
+                .supervisor
+                .start_or_restart(&cfg, mode, state.dry_run_core_on_switch)
+                .await?;
+            core_restarted = true;
+        }
+    }
+    if let Err(err) = state.commit_config_and_routing(cfg).await {
+        if core_restarted {
+            let _ = state.restore_config_and_core(prev_cfg).await;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn update_preset(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1008,10 +1038,11 @@ async fn update_preset(
 ) -> Result<Json<RoutingConfig>, WebError> {
     let _sess = require_auth(&state, &headers, true).await?;
     let _lock = state.mutation_lock.lock().await;
-    let mut cfg = state.config.read().await.clone();
+    let prev_cfg = state.config.read().await.clone();
+    let mut cfg = prev_cfg.clone();
     cfg.routing.preset = req.preset;
     let out = cfg.routing.clone();
-    state.commit_config_and_routing(cfg).await?;
+    commit_routing_mutation(&state, prev_cfg, cfg).await?;
     Ok(Json(out))
 }
 
@@ -1123,9 +1154,10 @@ async fn add_custom_rule(
         action: req.action,
         comment: req.comment,
     };
-    let mut cfg = state.config.read().await.clone();
+    let prev_cfg = state.config.read().await.clone();
+    let mut cfg = prev_cfg.clone();
     cfg.routing.custom_rules.push(rule.clone());
-    state.commit_config_and_routing(cfg).await?;
+    commit_routing_mutation(&state, prev_cfg, cfg).await?;
     Ok(Json(rule))
 }
 
@@ -1136,13 +1168,14 @@ async fn delete_custom_rule(
 ) -> Result<Json<serde_json::Value>, WebError> {
     let _sess = require_auth(&state, &headers, true).await?;
     let _lock = state.mutation_lock.lock().await;
-    let mut cfg = state.config.read().await.clone();
+    let prev_cfg = state.config.read().await.clone();
+    let mut cfg = prev_cfg.clone();
     let before = cfg.routing.custom_rules.len();
     cfg.routing.custom_rules.retain(|r| r.id != id);
     if cfg.routing.custom_rules.len() == before {
         return Err(WebError::NotFound(format!("rule '{id}' not found")));
     }
-    state.commit_config_and_routing(cfg).await?;
+    commit_routing_mutation(&state, prev_cfg, cfg).await?;
     Ok(Json(serde_json::json!({ "deleted": id })))
 }
 
@@ -2163,19 +2196,31 @@ mod tests {
         assert_eq!(bad_mac_resp.status(), StatusCode::BAD_REQUEST);
         assert!(st.config.read().await.routing.devices.is_empty());
 
-        // 3. Invalid custom CIDR rule does NOT overwrite config.json on disk
-        let bad_rule_req = Request::builder()
-            .method("POST")
-            .uri("/api/v1/routing/rules")
-            .header(header::COOKIE, &cookie)
-            .header("x-csrf-token", &csrf)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                r#"{"kind":"cidr","pattern":"999.999.999.999/32","action":"proxy"}"#,
-            ))
-            .expect("req");
-        let bad_rule_resp = app.clone().oneshot(bad_rule_req).await.expect("oneshot");
-        assert_eq!(bad_rule_resp.status(), StatusCode::BAD_REQUEST);
+        // 3. Invalid custom CIDR and >253-char domain rules fail fast (400), never overwrite config.json,
+        //    and never resurrect a Stopped core.
+        assert_eq!(st.supervisor.snapshot().await.status, CoreStatus::Stopped);
+        for (kind, pattern) in [
+            ("cidr", "10.0.0.999/24".to_string()),
+            ("domain_suffix", format!("{}.com", "a".repeat(251))),
+        ] {
+            let bad_rule_req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/routing/rules")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "kind": kind,
+                        "pattern": pattern,
+                        "action": "proxy",
+                    }))
+                    .expect("vec"),
+                ))
+                .expect("req");
+            let bad_rule_resp = app.clone().oneshot(bad_rule_req).await.expect("oneshot");
+            assert_eq!(bad_rule_resp.status(), StatusCode::BAD_REQUEST);
+        }
         assert!(st
             .store
             .load()
@@ -2183,6 +2228,7 @@ mod tests {
             .routing
             .custom_rules
             .is_empty());
+        assert_eq!(st.supervisor.snapshot().await.status, CoreStatus::Stopped);
 
         // 4. Add subscription with token URL and verify diagnostic bundle masks it
         let sub_req = Request::builder()

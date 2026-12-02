@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-02
+
+### Added
+- **SNI-Level Xray Routing (`build_xray_routing`)**: Generates domain routing rules for `redir-in` ordered by `DomainTrie` specificity (exact before suffix, deepest suffix first), preventing CDN shared-IP collisions from sending Direct or `.ru` domains through the foreign proxy. In `BypassRu` preset, automatically appends `["domain:ru", "domain:xn--p1ai"] -> "direct"` after custom rules (preserving `SelectiveRefilter` `.ru` bypass exceptions); under `BypassRu`, `redir-in` SNI `.ru` direct rules also take precedence for `ProxyAll` devices unless overridden by a custom domain `Proxy` rule. Custom rule and preset changes cleanly restart the running core only when Xray routing rules actually change.
+- **Optional LAN Client DoH / DoT Blocker (`block_client_doh_dot`)**: Disabled (`false`) by default and configurable under **Engine -> Memory & Low-RAM Tuning**. When enabled, rejects TCP/UDP port `853` and known public DoH resolver IPs on port `443` in `forward` (while returning before transparent proxy interception so `AllProxy`/`BypassRu` cannot override the block), and answers `NXDOMAIN` for public DoH hostnames from LAN peers while exempting loopback (including IPv4-mapped `::ffff:127.0.0.1`).
+
+### Changed
+- **DNS Proxy IP Upper TTL Clamp**: Increased dynamic `proxy_v4`/`proxy_v6` timeout upper bound from `7200` seconds (2 hours) to `43200` seconds (12 hours) across both `nftables` (Netlink + `nft` fallback) and `iptables` (`ipset`), reducing mid-session drops for long-lived connections while retaining the `1800`s minimum floor.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

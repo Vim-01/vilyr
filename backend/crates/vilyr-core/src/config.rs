@@ -590,6 +590,8 @@ pub struct EngineTuning {
     pub tproxy_mode: TproxyMode,
     #[serde(default)]
     pub low_ram_sysctl: bool,
+    #[serde(default)]
+    pub block_client_doh_dot: bool,
 }
 
 fn default_xray_bin_path() -> String {
@@ -643,6 +645,7 @@ impl Default for EngineTuning {
             upstream_dns_fallback: default_upstream_dns_fallback(),
             tproxy_mode: TproxyMode::Auto,
             low_ram_sysctl: false,
+            block_client_doh_dot: false,
         }
     }
 }

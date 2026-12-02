@@ -42,6 +42,7 @@ pub struct RouteTraceResult {
 #[derive(Debug, Clone)]
 pub struct RoutingState {
     pub bypass_enabled: bool,
+    pub block_client_doh_dot: bool,
     pub preset: RoutingPreset,
     pub upstream_primary: String,
     pub upstream_fallback: String,
@@ -58,6 +59,7 @@ impl Default for RoutingState {
     fn default() -> Self {
         Self {
             bypass_enabled: false,
+            block_client_doh_dot: false,
             preset: RoutingPreset::SelectiveRefilter,
             upstream_primary: "127.0.0.1:5053".into(),
             upstream_fallback: "1.1.1.1:53".into(),
@@ -125,6 +127,7 @@ impl RoutingState {
 
         Ok(Self {
             bypass_enabled: cfg.bypass_enabled,
+            block_client_doh_dot: cfg.tuning.block_client_doh_dot,
             preset: cfg.routing.preset,
             upstream_primary: cfg.tuning.upstream_dns.clone(),
             upstream_fallback: cfg.tuning.upstream_dns_fallback.clone(),
@@ -913,7 +916,7 @@ pub async fn start_dns_forwarder(
                             let batcher_c = batcher.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                if let Ok(reply) = handle_dns_packet(&req, &routing_c, &nft_c, &cache_c, Some(&batcher_c)).await {
+                                if let Ok(reply) = handle_dns_packet(&req, Some(peer.ip()), &routing_c, &nft_c, &cache_c, Some(&batcher_c)).await {
                                     let _ = sock_c.send_to(&reply, peer).await;
                                 }
                             });
@@ -940,7 +943,7 @@ pub async fn start_dns_forwarder(
                         }
                     }
                     accepted = tcp_listener.accept() => {
-                        if let Ok((mut stream, _)) = accepted {
+                        if let Ok((mut stream, tcp_peer)) = accepted {
                             let Ok(permit) = sem.clone().try_acquire_owned() else {
                                 continue;
                             };
@@ -966,7 +969,7 @@ pub async fn start_dns_forwarder(
                                     Ok(Ok(_)) => {}
                                     _ => return,
                                 }
-                                if let Ok(reply) = handle_dns_packet(&pkt, &routing_c, &nft_c, &cache_c, Some(&batcher_c)).await {
+                                if let Ok(reply) = handle_dns_packet(&pkt, Some(tcp_peer.ip()), &routing_c, &nft_c, &cache_c, Some(&batcher_c)).await {
                                     if let Ok(len16) = u16::try_from(reply.len()) {
                                         let _ = stream.write_all(&len16.to_be_bytes()).await;
                                         let _ = stream.write_all(&reply).await;
@@ -987,26 +990,58 @@ pub async fn start_dns_forwarder(
     })
 }
 
-fn is_doh_canary_domain(qname: &str) -> bool {
+fn domain_matches_any(qname: &str, list: &[&str]) -> bool {
     let Ok(norm) = normalize_domain(qname) else {
         return false;
     };
-    [
-        "use-application-dns.net",
-        "mask.icloud.com",
-        "mask-h2.icloud.com",
-    ]
-    .iter()
-    .any(|&canary| {
-        norm == canary
-            || (norm.len() > canary.len()
-                && norm.ends_with(canary)
-                && norm.as_bytes()[norm.len() - canary.len() - 1] == b'.')
+    list.iter().any(|&item| {
+        norm == item
+            || (norm.len() > item.len()
+                && norm.ends_with(item)
+                && norm.as_bytes()[norm.len() - item.len() - 1] == b'.')
     })
+}
+
+fn is_doh_canary_domain(qname: &str) -> bool {
+    domain_matches_any(
+        qname,
+        &[
+            "use-application-dns.net",
+            "mask.icloud.com",
+            "mask-h2.icloud.com",
+        ],
+    )
+}
+
+fn is_public_doh_domain(qname: &str) -> bool {
+    domain_matches_any(
+        qname,
+        &[
+            "dns.google",
+            "cloudflare-dns.com",
+            "one.one.one.one",
+            "dns.cloudflare.com",
+            "dns.quad9.net",
+            "doh.opendns.com",
+            "dns.adguard-dns.com",
+            "dns.nextdns.io",
+        ],
+    )
+}
+
+fn is_loopback_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        // Dual-stack `[::]:5353` delivers local IPv4 sockets as `::ffff:127.0.0.1`
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
 }
 
 async fn handle_dns_packet(
     req: &[u8],
+    peer_ip: Option<IpAddr>,
     routing: &Arc<RwLock<Arc<RoutingState>>>,
     nft: &Arc<dyn NftDriver>,
     cache: &Arc<DnsIpCache>,
@@ -1018,7 +1053,18 @@ async fn handle_dns_packet(
     let (domain_action, matched_rule) = routing_snap.classify_domain(&question.qname);
     let explicit_domain_rule = matched_rule.is_some();
 
-    if domain_action == RuleAction::Block || is_doh_canary_domain(&question.qname) {
+    let has_custom_domain_rule = matched_rule
+        .as_deref()
+        .is_some_and(|r| r.starts_with("custom:"));
+    let block_doh_host = routing_snap.block_client_doh_dot
+        && !routing_snap.bypass_enabled
+        && routing_snap.preset != RoutingPreset::DirectOnly
+        && !has_custom_domain_rule
+        && !peer_ip.is_some_and(is_loopback_peer)
+        && is_public_doh_domain(&question.qname);
+
+    if domain_action == RuleAction::Block || is_doh_canary_domain(&question.qname) || block_doh_host
+    {
         if let Some(nx) = build_nxdomain_reply(req) {
             return Ok(nx);
         }
@@ -1337,12 +1383,109 @@ mod tests {
             "mask-h2.icloud.com",
         ] {
             let query = build_query(0x4242, domain, 1);
-            let reply = handle_dns_packet(&query, &routing, &nft, &cache, None)
+            let reply = handle_dns_packet(&query, None, &routing, &nft, &cache, None)
                 .await
                 .expect("nxdomain reply");
             assert!(reply.len() >= 12);
             assert_eq!(reply[3] & 0x0f, 3, "expected NXDOMAIN for {domain}");
         }
+    }
+
+    #[tokio::test]
+    async fn blocks_doh_domains_for_lan_only_and_allows_ipv4_mapped_loopback() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_addr = upstream.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let reply = build_a_reply(&buf[..n], Ipv4Addr::new(8, 8, 8, 8), 300);
+                let _ = upstream.send_to(&reply, peer).await;
+            }
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.tuning.upstream_dns = upstream_addr.to_string();
+        cfg.tuning.upstream_dns_fallback = String::new();
+        cfg.tuning.block_client_doh_dot = true;
+        let routing = Arc::new(RwLock::new(Arc::new(
+            RoutingState::from_config(&cfg, "", "").expect("state"),
+        )));
+        let nft: Arc<dyn NftDriver> = Arc::new(DryRunNftDriver::new());
+        let cache = Arc::new(DnsIpCache::new());
+
+        let lan_peer: IpAddr = "192.168.31.100".parse().expect("lan ip");
+        for host in ["dns.google", "one.one.one.one"] {
+            let q = build_query(0x5151, host, 1);
+            let lan_reply = handle_dns_packet(&q, Some(lan_peer), &routing, &nft, &cache, None)
+                .await
+                .expect("lan reply");
+            assert_eq!(
+                lan_reply[3] & 0x0f,
+                3,
+                "LAN DoH hostname {host} must get NXDOMAIN"
+            );
+        }
+
+        let q = build_query(0x5151, "dns.google", 1);
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().expect("mapped loopback");
+        let router_reply =
+            handle_dns_packet(&q, Some(mapped_loopback), &routing, &nft, &cache, None)
+                .await
+                .expect("router loopback reply");
+        assert_eq!(
+            router_reply[3] & 0x0f,
+            0,
+            "Router IPv4-mapped loopback must NOT be NXDOMAINed"
+        );
+
+        // Respect bypass_enabled
+        let mut bypass_cfg = cfg.clone();
+        bypass_cfg.bypass_enabled = true;
+        *routing.write().await =
+            Arc::new(RoutingState::from_config(&bypass_cfg, "", "").expect("bypass state"));
+        let bypass_reply = handle_dns_packet(&q, Some(lan_peer), &routing, &nft, &cache, None)
+            .await
+            .expect("bypass reply");
+        assert_eq!(bypass_reply[3] & 0x0f, 0, "Bypass must allow DoH lookups");
+
+        // Respect DirectOnly preset
+        let mut direct_cfg = cfg.clone();
+        direct_cfg.routing.preset = RoutingPreset::DirectOnly;
+        *routing.write().await =
+            Arc::new(RoutingState::from_config(&direct_cfg, "", "").expect("direct_only state"));
+        let direct_reply = handle_dns_packet(&q, Some(lan_peer), &routing, &nft, &cache, None)
+            .await
+            .expect("direct_only reply");
+        assert_eq!(
+            direct_reply[3] & 0x0f,
+            0,
+            "DirectOnly must allow DoH lookups"
+        );
+
+        // Respect explicit custom domain rule overriding a DoH hostname
+        let mut custom_cfg = cfg;
+        custom_cfg
+            .routing
+            .custom_rules
+            .push(vilyr_core::CustomRule {
+                id: "doh_allow".into(),
+                kind: RuleKind::DomainExact,
+                pattern: "dns.nextdns.io".into(),
+                action: RuleAction::Direct,
+                comment: None,
+            });
+        *routing.write().await =
+            Arc::new(RoutingState::from_config(&custom_cfg, "", "").expect("custom state"));
+        let q_nextdns = build_query(0x5152, "dns.nextdns.io", 1);
+        let custom_reply =
+            handle_dns_packet(&q_nextdns, Some(lan_peer), &routing, &nft, &cache, None)
+                .await
+                .expect("custom reply");
+        assert_eq!(
+            custom_reply[3] & 0x0f,
+            0,
+            "Explicit custom domain rule must bypass DoH NXDOMAIN block"
+        );
     }
 
     struct DelayedCountingNftDriver {

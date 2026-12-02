@@ -1,7 +1,8 @@
 use crate::error::RoutingError;
 use crate::nft::{
     configure_tproxy_policy_routing_ip, find_executable, is_valid_mac, FirewallBackend, NftDriver,
-    NftFuture, NftRenderParams,
+    NftFuture, NftRenderParams, DOH_RESOLVER_V4, DOH_RESOLVER_V6, PROXY_IP_TTL_MAX_SECS,
+    PROXY_IP_TTL_MIN_SECS,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Stdio;
@@ -21,6 +22,8 @@ const SET_BLOCK_V4: &str = "vilyr_block_v4";
 const SET_BLOCK_V6: &str = "vilyr_block_v6";
 const SET_VPS_V4: &str = "vilyr_vps_v4";
 const SET_VPS_V6: &str = "vilyr_vps_v6";
+const SET_DOH_V4: &str = "vilyr_doh_v4";
+const SET_DOH_V6: &str = "vilyr_doh_v6";
 
 const V4_DIRECT_NETS: &[&str] = &[
     "127.0.0.0/8",
@@ -40,6 +43,7 @@ const OWNED_HOOKS: &[(&str, &str, &str)] = &[
     ("nat", "PREROUTING", "VILYR_DNS"),
     ("nat", "PREROUTING", "VILYR_REDIR"),
     ("filter", "FORWARD", "VILYR_UDP_GUARD"),
+    ("filter", "FORWARD", "VILYR_DOH_GUARD"),
 ];
 
 const OWNED_CHAINS: &[(&str, &str)] = &[
@@ -49,6 +53,7 @@ const OWNED_CHAINS: &[(&str, &str)] = &[
     ("nat", "VILYR_DNS"),
     ("nat", "VILYR_REDIR"),
     ("filter", "VILYR_UDP_GUARD"),
+    ("filter", "VILYR_DOH_GUARD"),
 ];
 
 /// Output of executing a subprocess command.
@@ -233,6 +238,21 @@ pub fn render_ipset_restore_scripts(params: &NftRenderParams) -> (String, String
         s6.push_str(&format!("add {SET_VPS_V6} {ip}\n"));
     }
 
+    if params.block_client_doh_dot {
+        s4.push_str(&format!(
+            "create {SET_DOH_V4} hash:ip family inet\nflush {SET_DOH_V4}\n"
+        ));
+        for ip in DOH_RESOLVER_V4 {
+            s4.push_str(&format!("add {SET_DOH_V4} {ip}\n"));
+        }
+        s6.push_str(&format!(
+            "create {SET_DOH_V6} hash:ip family inet6\nflush {SET_DOH_V6}\n"
+        ));
+        for ip in DOH_RESOLVER_V6 {
+            s6.push_str(&format!("add {SET_DOH_V6} {ip}\n"));
+        }
+    }
+
     (s4, s6)
 }
 
@@ -242,7 +262,7 @@ pub fn render_ipset_add_ips_scripts(
     v6: &[IpAddr],
     ttl_secs: u32,
 ) -> (Option<String>, Option<String>) {
-    let clamped_ttl = ttl_secs.clamp(1800, 7200);
+    let clamped_ttl = ttl_secs.clamp(PROXY_IP_TTL_MIN_SECS, PROXY_IP_TTL_MAX_SECS);
     let mut s4 = String::new();
     let mut s6 = String::new();
     for ip in v4 {
@@ -279,28 +299,30 @@ pub fn render_iptables_restore(
         }
     }
 
-    let (set_proxy, set_static, set_direct, set_block, set_vps, direct_nets, loopback_net) = if ipv6
-    {
-        (
-            SET_PROXY_V6,
-            SET_STATIC_V6,
-            SET_DIRECT_V6,
-            SET_BLOCK_V6,
-            SET_VPS_V6,
-            V6_DIRECT_NETS,
-            "::1/128",
-        )
-    } else {
-        (
-            SET_PROXY_V4,
-            SET_STATIC_V4,
-            SET_DIRECT_V4,
-            SET_BLOCK_V4,
-            SET_VPS_V4,
-            V4_DIRECT_NETS,
-            "127.0.0.0/8",
-        )
-    };
+    let (set_proxy, set_static, set_direct, set_block, set_vps, set_doh, direct_nets, loopback_net) =
+        if ipv6 {
+            (
+                SET_PROXY_V6,
+                SET_STATIC_V6,
+                SET_DIRECT_V6,
+                SET_BLOCK_V6,
+                SET_VPS_V6,
+                SET_DOH_V6,
+                V6_DIRECT_NETS,
+                "::1/128",
+            )
+        } else {
+            (
+                SET_PROXY_V4,
+                SET_STATIC_V4,
+                SET_DIRECT_V4,
+                SET_BLOCK_V4,
+                SET_VPS_V4,
+                SET_DOH_V4,
+                V4_DIRECT_NETS,
+                "127.0.0.0/8",
+            )
+        };
 
     let use_tproxy = params.mode == TproxyMode::Tproxy;
     let need_udp_guard = !use_tproxy
@@ -368,6 +390,16 @@ pub fn render_iptables_restore(
             out.push_str(&format!(
                 "-A VILYR_TPROXY -m set --match-set {set_direct} dst -j RETURN\n"
             ));
+            if params.block_client_doh_dot {
+                out.push_str("-A VILYR_TPROXY -p tcp --dport 853 -j RETURN\n");
+                out.push_str("-A VILYR_TPROXY -p udp --dport 853 -j RETURN\n");
+                out.push_str(&format!(
+                    "-A VILYR_TPROXY -p tcp --dport 443 -m set --match-set {set_doh} dst -j RETURN\n"
+                ));
+                out.push_str(&format!(
+                    "-A VILYR_TPROXY -p udp --dport 443 -m set --match-set {set_doh} dst -j RETURN\n"
+                ));
+            }
             out.push_str("-A VILYR_TPROXY -p tcp -m socket --transparent -j VILYR_DIVERT\n");
             out.push_str("-A VILYR_TPROXY -p udp -m socket --transparent -j VILYR_DIVERT\n");
 
@@ -458,6 +490,12 @@ pub fn render_iptables_restore(
             out.push_str(&format!(
                 "-A VILYR_REDIR -m set --match-set {set_direct} dst -j RETURN\n"
             ));
+            if params.block_client_doh_dot {
+                out.push_str("-A VILYR_REDIR -p tcp --dport 853 -j RETURN\n");
+                out.push_str(&format!(
+                    "-A VILYR_REDIR -p tcp --dport 443 -m set --match-set {set_doh} dst -j RETURN\n"
+                ));
+            }
             for mac in &params.proxy_all_macs {
                 out.push_str(&format!(
                     "-A VILYR_REDIR -p tcp -m mac --mac-source {mac} -j REDIRECT --to-ports {port}\n"
@@ -482,48 +520,90 @@ pub fn render_iptables_restore(
         out.push_str("COMMIT\n");
     }
 
-    // 3. *filter (VILYR_UDP_GUARD for Redirect mode; bare `-j REJECT` works on both v4 and v6)
-    if need_udp_guard {
-        out.push_str("*filter\n:VILYR_UDP_GUARD - [0:0]\n-F VILYR_UDP_GUARD\n");
-        out.push_str("-A VILYR_UDP_GUARD ! -p udp -j RETURN\n");
-        out.push_str("-A VILYR_UDP_GUARD -p udp --dport 53 -j RETURN\n");
-        out.push_str("-A VILYR_UDP_GUARD -m mark --mark 0xff/0xffffffff -j RETURN\n");
-        if params.use_fib_guard {
-            out.push_str(&format!(
-                "-A VILYR_UDP_GUARD -m addrtype --dst-type {addrtype_dst_types} -j RETURN\n"
-            ));
+    // 3. *filter (VILYR_UDP_GUARD for Redirect mode + VILYR_DOH_GUARD when blocking client DoT/DoH;
+    // bare `-j REJECT` works on both IPv4 and IPv6)
+    if need_udp_guard || params.block_client_doh_dot {
+        out.push_str("*filter\n");
+        if need_udp_guard {
+            out.push_str(":VILYR_UDP_GUARD - [0:0]\n");
         }
-        out.push_str(&format!(
-            "-A VILYR_UDP_GUARD -m set --match-set {set_vps} dst -j RETURN\n"
-        ));
-        for net in direct_nets {
-            out.push_str(&format!("-A VILYR_UDP_GUARD -d {net} -j RETURN\n"));
+        if params.block_client_doh_dot {
+            out.push_str(":VILYR_DOH_GUARD - [0:0]\n");
         }
-        for mac in &params.bypass_macs {
-            out.push_str(&format!(
-                "-A VILYR_UDP_GUARD -m mac --mac-source {mac} -j RETURN\n"
-            ));
-        }
-        out.push_str(&format!(
-            "-A VILYR_UDP_GUARD -m set --match-set {set_direct} dst -j RETURN\n"
-        ));
-        for mac in &params.proxy_all_macs {
-            out.push_str(&format!(
-                "-A VILYR_UDP_GUARD -m mac --mac-source {mac} -j REJECT\n"
-            ));
-        }
-        match params.preset {
-            RoutingPreset::AllProxy => {
-                out.push_str("-A VILYR_UDP_GUARD -j REJECT\n");
+        if need_udp_guard {
+            out.push_str("-F VILYR_UDP_GUARD\n");
+            out.push_str("-A VILYR_UDP_GUARD ! -p udp -j RETURN\n");
+            out.push_str("-A VILYR_UDP_GUARD -p udp --dport 53 -j RETURN\n");
+            out.push_str("-A VILYR_UDP_GUARD -m mark --mark 0xff/0xffffffff -j RETURN\n");
+            if params.use_fib_guard {
+                out.push_str(&format!(
+                    "-A VILYR_UDP_GUARD -m addrtype --dst-type {addrtype_dst_types} -j RETURN\n"
+                ));
             }
-            RoutingPreset::SelectiveRefilter | RoutingPreset::BypassRu => {
-                for set_name in [set_proxy, set_static] {
-                    out.push_str(&format!(
-                        "-A VILYR_UDP_GUARD -m set --match-set {set_name} dst -j REJECT\n"
-                    ));
+            out.push_str(&format!(
+                "-A VILYR_UDP_GUARD -m set --match-set {set_vps} dst -j RETURN\n"
+            ));
+            for net in direct_nets {
+                out.push_str(&format!("-A VILYR_UDP_GUARD -d {net} -j RETURN\n"));
+            }
+            for mac in &params.bypass_macs {
+                out.push_str(&format!(
+                    "-A VILYR_UDP_GUARD -m mac --mac-source {mac} -j RETURN\n"
+                ));
+            }
+            out.push_str(&format!(
+                "-A VILYR_UDP_GUARD -m set --match-set {set_direct} dst -j RETURN\n"
+            ));
+            for mac in &params.proxy_all_macs {
+                out.push_str(&format!(
+                    "-A VILYR_UDP_GUARD -m mac --mac-source {mac} -j REJECT\n"
+                ));
+            }
+            match params.preset {
+                RoutingPreset::AllProxy => {
+                    out.push_str("-A VILYR_UDP_GUARD -j REJECT\n");
                 }
+                RoutingPreset::SelectiveRefilter | RoutingPreset::BypassRu => {
+                    for set_name in [set_proxy, set_static] {
+                        out.push_str(&format!(
+                            "-A VILYR_UDP_GUARD -m set --match-set {set_name} dst -j REJECT\n"
+                        ));
+                    }
+                }
+                RoutingPreset::DirectOnly => {}
             }
-            RoutingPreset::DirectOnly => {}
+        }
+        if params.block_client_doh_dot {
+            out.push_str("-F VILYR_DOH_GUARD\n");
+            out.push_str("-A VILYR_DOH_GUARD -m mark --mark 0xff/0xffffffff -j RETURN\n");
+            out.push_str("-A VILYR_DOH_GUARD -i lo -j RETURN\n");
+            if params.use_fib_guard {
+                out.push_str(&format!(
+                    "-A VILYR_DOH_GUARD -m addrtype --dst-type {addrtype_dst_types} -j RETURN\n"
+                ));
+            }
+            out.push_str(&format!(
+                "-A VILYR_DOH_GUARD -m set --match-set {set_vps} dst -j RETURN\n"
+            ));
+            for net in direct_nets {
+                out.push_str(&format!("-A VILYR_DOH_GUARD -d {net} -j RETURN\n"));
+            }
+            for mac in &params.bypass_macs {
+                out.push_str(&format!(
+                    "-A VILYR_DOH_GUARD -m mac --mac-source {mac} -j RETURN\n"
+                ));
+            }
+            out.push_str(&format!(
+                "-A VILYR_DOH_GUARD -m set --match-set {set_direct} dst -j RETURN\n"
+            ));
+            out.push_str("-A VILYR_DOH_GUARD -p tcp --dport 853 -j REJECT\n");
+            out.push_str("-A VILYR_DOH_GUARD -p udp --dport 853 -j REJECT\n");
+            out.push_str(&format!(
+                "-A VILYR_DOH_GUARD -p tcp --dport 443 -m set --match-set {set_doh} dst -j REJECT\n"
+            ));
+            out.push_str(&format!(
+                "-A VILYR_DOH_GUARD -p udp --dport 443 -m set --match-set {set_doh} dst -j REJECT\n"
+            ));
         }
         out.push_str("COMMIT\n");
     }
@@ -732,6 +812,31 @@ impl<R: CommandRunner> IptablesIpsetDriver<R> {
                 )));
             }
         }
+        if params.block_client_doh_dot {
+            let res = self
+                .runner
+                .run(
+                    bin,
+                    &[
+                        "-w",
+                        "-t",
+                        "filter",
+                        "-I",
+                        "FORWARD",
+                        "1",
+                        "-j",
+                        "VILYR_DOH_GUARD",
+                    ],
+                    None,
+                )
+                .await?;
+            if !res.success {
+                return Err(RoutingError::Nft(format!(
+                    "{bin} insert VILYR_DOH_GUARD failed: {}",
+                    res.stderr.trim()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -928,6 +1033,8 @@ impl<R: CommandRunner + 'static> NftDriver for IptablesIpsetDriver<R> {
                 SET_BLOCK_V6,
                 SET_VPS_V4,
                 SET_VPS_V6,
+                SET_DOH_V4,
+                SET_DOH_V6,
             ] {
                 let _ = self
                     .runner
@@ -997,6 +1104,7 @@ mod tests {
             redir_port: 12345,
             dns_listen_port: 5353,
             dns_intercept: true,
+            block_client_doh_dot: false,
             use_fib_guard: true,
             flush_dynamic_sets: true,
             vps_endpoints: vec!["203.0.113.10".parse().expect("v4")],
@@ -1031,7 +1139,44 @@ mod tests {
             render_ipset_add_ips_scripts(&["1.1.1.1".parse().unwrap()], &[], 999_999);
         assert!(add_max
             .expect("add_max")
-            .contains("add vilyr_proxy_v4 1.1.1.1 timeout 7200\n"));
+            .contains("add vilyr_proxy_v4 1.1.1.1 timeout 43200\n"));
+    }
+
+    #[test]
+    fn renders_doh_dot_guard_when_enabled_for_iptables() {
+        let mut params = sample_params(TproxyMode::Tproxy);
+        params.block_client_doh_dot = true;
+
+        let (s4, s6) = render_ipset_restore_scripts(&params);
+        assert!(s4.contains("create vilyr_doh_v4 hash:ip family inet"));
+        assert!(s4.contains("add vilyr_doh_v4 1.1.1.1\n"));
+        assert!(s6.contains("create vilyr_doh_v6 hash:ip family inet6"));
+        assert!(s6.contains("add vilyr_doh_v6 2606:4700:4700::1111\n"));
+
+        let tproxy_v4 = render_iptables_restore(&params, false).expect("tproxy doh v4");
+        assert!(tproxy_v4.contains("-A VILYR_TPROXY -p tcp --dport 853 -j RETURN\n"));
+        assert!(tproxy_v4.contains(
+            "-A VILYR_TPROXY -p tcp --dport 443 -m set --match-set vilyr_doh_v4 dst -j RETURN\n"
+        ));
+        assert!(tproxy_v4.contains(":VILYR_DOH_GUARD - [0:0]\n"));
+        assert!(tproxy_v4.contains("-A VILYR_DOH_GUARD -p tcp --dport 853 -j REJECT\n"));
+        assert!(tproxy_v4.contains(
+            "-A VILYR_DOH_GUARD -p udp --dport 443 -m set --match-set vilyr_doh_v4 dst -j REJECT\n"
+        ));
+
+        let redir_v4 = render_iptables_restore(
+            &NftRenderParams {
+                mode: TproxyMode::Redirect,
+                ..params
+            },
+            false,
+        )
+        .expect("redir doh v4");
+        assert!(redir_v4.contains("-A VILYR_REDIR -p tcp --dport 853 -j RETURN\n"));
+        assert!(redir_v4.contains(
+            "-A VILYR_REDIR -p tcp --dport 443 -m set --match-set vilyr_doh_v4 dst -j RETURN\n"
+        ));
+        assert!(redir_v4.contains(":VILYR_DOH_GUARD - [0:0]\n"));
     }
 
     #[test]
