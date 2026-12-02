@@ -18,6 +18,7 @@ import type {
   SubscriptionConfig,
   SysctlState,
   SystemTelemetry,
+  TelemetrySummary,
   ThemeMode,
   ThemeSeed,
 } from './types';
@@ -41,6 +42,7 @@ export const engineState = signal<EngineViewResponse | null>(null);
 export const sysctlState = signal<SysctlState | null>(null);
 export const snapshotsState = signal<SnapshotMeta[]>([]);
 export const telemetryState = signal<SystemTelemetry | null>(null);
+export const telemetrySummaryState = signal<TelemetrySummary | null>(null);
 export const logLines = signal<string[]>([]);
 export const rollbackBanner = signal<RollbackStatusView>({ pending: false, remaining_secs: 0 });
 export const themeSeed = signal<ThemeSeed>(savedTheme.seed);
@@ -160,27 +162,42 @@ export function startRealtime(): void {
     },
     onTelemetry: (ev) => {
       if (telemetryState.value) {
-        telemetryState.value = {
+        const nextTel: SystemTelemetry = {
           ...telemetryState.value,
           mem_available_kib: ev.mem_available_kib,
           vilyrd_rss_kib: ev.vilyrd_rss_kib,
           core_rss_kib: ev.core_rss_kib,
           conntrack_count: ev.conntrack_count,
+          cpu_usage_pct: ev.cpu_usage_pct ?? telemetryState.value.cpu_usage_pct,
+          cpu_softirq_pct: ev.cpu_softirq_pct ?? telemetryState.value.cpu_softirq_pct,
+          swap_used_kib: ev.swap_used_kib ?? telemetryState.value.swap_used_kib,
+          sockets_used: ev.sockets_used ?? telemetryState.value.sockets_used,
+          wan_rx_kbps: ev.wan_rx_kbps ?? telemetryState.value.wan_rx_kbps,
+          wan_tx_kbps: ev.wan_tx_kbps ?? telemetryState.value.wan_tx_kbps,
+          core_fds: ev.core_fds ?? telemetryState.value.core_fds,
+          soc_temp_mc: ev.soc_temp_mc ?? telemetryState.value.soc_temp_mc,
         };
+        telemetryState.value = nextTel;
+        if (telemetrySummaryState.value) {
+          telemetrySummaryState.value = {
+            ...telemetrySummaryState.value,
+            live: nextTel,
+          };
+        }
       }
     },
   });
 }
 
 export async function refreshAll(): Promise<void> {
-  const [st, nd, rt, eng, sys, snaps, tel, logs] = await Promise.all([
+  const [st, nd, rt, eng, sys, snaps, telSum, logs] = await Promise.all([
     api.getStatus(),
     api.getNodes(),
     api.getRouting(),
     api.getEngine(),
     api.getSysctl().catch(() => null),
     api.listSnapshots(),
-    api.getTelemetry(),
+    api.getTelemetrySummary(),
     api.getLogs(200),
   ]);
 
@@ -192,7 +209,8 @@ export async function refreshAll(): Promise<void> {
   engineState.value = eng;
   sysctlState.value = sys;
   snapshotsState.value = snaps;
-  telemetryState.value = tel;
+  telemetrySummaryState.value = telSum;
+  telemetryState.value = telSum.live;
   logLines.value = logs.lines;
   startRollbackCountdown(st.rollback);
 

@@ -209,23 +209,35 @@ async fn run_daemon(opts: clap_free_args::DaemonOpts) -> Result<(), Box<dyn std:
         });
     }
 
-    // Broadcast hardware telemetry every 2s only when at least 1 SSE client is connected
+    // Sample hardware telemetry every 2s into ring history; publish SSE only when UI clients listen
     {
         let state_c = state.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             loop {
                 ticker.tick().await;
+                let sup = state_c.supervisor.snapshot().await;
+                let dir = state_c.store.state_dir().to_path_buf();
+                let tel = {
+                    let mut hist = state_c.telemetry.lock().await;
+                    hist.record(sup.pid, &dir)
+                };
                 if state_c.sse.client_count() == 0 {
                     continue;
                 }
-                let sup = state_c.supervisor.snapshot().await;
-                let tel = collect_telemetry(sup.pid, state_c.store.state_dir());
                 state_c.sse.publish(SseMessage::Telemetry {
                     mem_available_kib: tel.mem_available_kib,
                     vilyrd_rss_kib: tel.vilyrd_rss_kib,
                     core_rss_kib: tel.core_rss_kib,
                     conntrack_count: tel.conntrack_count,
+                    cpu_usage_pct: tel.cpu_usage_pct,
+                    cpu_softirq_pct: tel.cpu_softirq_pct,
+                    swap_used_kib: tel.swap_used_kib,
+                    sockets_used: tel.sockets_used,
+                    wan_rx_kbps: tel.wan_rx_kbps,
+                    wan_tx_kbps: tel.wan_tx_kbps,
+                    core_fds: tel.core_fds,
+                    soc_temp_mc: tel.soc_temp_mc,
                 });
             }
         });

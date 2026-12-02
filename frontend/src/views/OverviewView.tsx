@@ -1,8 +1,8 @@
 import type { JSX } from 'preact';
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
 import { IconPlay, IconPlus, IconRefresh, IconWarning } from '../components/Icons';
-import { CoreStatusChip, M3Switch, RippleButton } from '../components/M3Controls';
+import { CoreStatusChip, M3Switch, RippleButton, SegmentedControl } from '../components/M3Controls';
 import { t } from '../i18n';
 import {
   activeTab,
@@ -13,12 +13,14 @@ import {
   routingState,
   statusState,
   telemetryState,
+  telemetrySummaryState,
 } from '../store';
-import type { RouteTraceResult } from '../types';
+import type { RouteTraceResult, TelemetryWindowKey, TelemetryWindowStats } from '../types';
 
 export function OverviewView(): JSX.Element {
   const st = statusState.value;
   const tel = telemetryState.value;
+  const telSum = telemetrySummaryState.value;
   const nodes = nodesState.value;
   const routing = routingState.value;
 
@@ -27,6 +29,27 @@ export function OverviewView(): JSX.Element {
   const [busyBypass, setBusyBypass] = useState(false);
   const [busySync, setBusySync] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [winKey, setWinKey] = useState<TelemetryWindowKey>('live');
+
+  useEffect(() => {
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const s = await api.getTelemetrySummary();
+        if (!cancelled) {
+          telemetrySummaryState.value = s;
+          telemetryState.value = s.live;
+        }
+      } catch {
+        /* ignore transient polling error */
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 6000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
 
   const toggleBypass = async (enabled: boolean) => {
     setBusyBypass(true);
@@ -77,9 +100,33 @@ export function OverviewView(): JSX.Element {
     }
   };
 
+  const liveWin: TelemetryWindowStats = {
+    cpu_usage_pct: tel?.cpu_usage_pct ?? 0,
+    cpu_softirq_pct: tel?.cpu_softirq_pct ?? 0,
+    mem_available_kib: tel?.mem_available_kib ?? 0,
+    mem_used_kib: tel ? Math.max(0, tel.mem_total_kib - tel.mem_available_kib) : 0,
+    vilyrd_rss_kib: tel?.vilyrd_rss_kib ?? 0,
+    core_rss_kib: tel?.core_rss_kib ?? 0,
+    swap_used_kib: tel?.swap_used_kib ?? 0,
+    conntrack_count: tel?.conntrack_count ?? 0,
+    sockets_used: tel?.sockets_used ?? 0,
+    core_fds: tel?.core_fds ?? 0,
+    vilyrd_fds: tel?.vilyrd_fds ?? 0,
+    wan_rx_kbps: tel?.wan_rx_kbps ?? 0,
+    wan_tx_kbps: tel?.wan_tx_kbps ?? 0,
+    wan_rx_pps: tel?.wan_rx_pps ?? 0,
+    wan_tx_pps: tel?.wan_tx_pps ?? 0,
+    soc_temp_mc: tel?.soc_temp_mc,
+  };
+  const viewStats: TelemetryWindowStats =
+    winKey === 'live' || !telSum ? liveWin : telSum[winKey];
+
   const memTotalMib = tel ? Math.max(1, Math.round(tel.mem_total_kib / 1024)) : 256;
-  const memAvailMib = tel ? Math.round(tel.mem_available_kib / 1024) : 0;
-  const memUsedPct = tel ? Math.min(100, Math.max(0, Math.round(((tel.mem_total_kib - tel.mem_available_kib) / Math.max(1, tel.mem_total_kib)) * 100))) : 0;
+  const memAvailMib = Math.round(viewStats.mem_available_kib / 1024);
+  const memUsedPct = tel
+    ? Math.min(100, Math.max(0, Math.round((viewStats.mem_used_kib / Math.max(1, tel.mem_total_kib)) * 100)))
+    : 0;
+  const fmtMbps = (kbps: number) => `${(kbps / 1000).toFixed(kbps >= 10_000 ? 1 : 2)} Mbps`;
 
   const activeNode = st?.active_node;
   const coreStatus = st?.supervisor.status ?? 'stopped';
@@ -200,7 +247,26 @@ export function OverviewView(): JSX.Element {
         </section>
       )}
 
-      {/* Telemetry Bento Grid */}
+      {/* Telemetry Window Switcher + Bento Grid */}
+      <div className="row-between" style={{ marginBottom: '-4px' }}>
+        <SegmentedControl<TelemetryWindowKey>
+          value={winKey}
+          options={[
+            { value: 'live', label: t('winLive') },
+            { value: 'm1', label: t('win1m') },
+            { value: 'm5', label: t('win5m') },
+            { value: 'm15', label: t('win15m') },
+            { value: 'all_avg', label: t('winAvg') },
+            { value: 'peak', label: t('winPeak') },
+          ]}
+          onChange={setWinKey}
+        />
+        <span className="muted" style={{ fontSize: '0.78rem' }}>
+          {telSum ? `${telSum.sample_count} samples` : ''}
+          {tel?.wan_iface ? ` · ${tel.wan_iface}` : ''}
+        </span>
+      </div>
+
       <section className="grid-3">
         <div className="m3-card">
           <div className="card-header">
@@ -231,10 +297,14 @@ export function OverviewView(): JSX.Element {
                 {t('ramAvail')}: <strong>{memAvailMib} / {memTotalMib} MiB</strong>
               </div>
               <div className="muted">
-                {t('ramDaemon')}: {tel ? `${(tel.vilyrd_rss_kib / 1024).toFixed(1)} MiB` : '—'}
+                {t('ramDaemon')}: <strong>{(viewStats.vilyrd_rss_kib / 1024).toFixed(1)} MiB</strong> ({viewStats.vilyrd_fds} FD)
               </div>
               <div className="muted">
-                {t('ramCore')}: {tel ? `${(tel.core_rss_kib / 1024).toFixed(1)} MiB` : '—'}
+                {t('ramCore')}: <strong>{(viewStats.core_rss_kib / 1024).toFixed(1)} MiB</strong> ({viewStats.core_fds} FD)
+              </div>
+              <div className="muted">
+                Swap (zram): <strong>{(viewStats.swap_used_kib / 1024).toFixed(1)}</strong> /{' '}
+                {tel?.swap_total_kib ? `${Math.round(tel.swap_total_kib / 1024)} MiB` : '0 MiB'}
               </div>
             </div>
           </div>
@@ -245,27 +315,33 @@ export function OverviewView(): JSX.Element {
             <h3 className="card-title">{t('netTelemetry')}</h3>
             <span className="chip">{routing?.preset ?? 'selective_refilter'}</span>
           </div>
-          <div style={{ fontSize: '1.35rem', fontWeight: 700, marginBottom: '6px' }}>
-            {tel ? tel.conntrack_count : 0}{' '}
-            <span className="muted" style={{ fontWeight: 400 }}>
-              / {tel?.conntrack_max ?? 0} conntrack
-            </span>
+          <div style={{ fontSize: '1.15rem', fontWeight: 700, marginBottom: '6px' }}>
+            ↓ {fmtMbps(viewStats.wan_rx_kbps)} · ↑ {fmtMbps(viewStats.wan_tx_kbps)}
           </div>
-          <div className="muted">
-            TCP inuse: <strong>{tel?.tcp_inuse ?? 0}</strong> · {t('domainsCount')}:{' '}
-            <strong>{routing?.refilter_domain_count ?? 0}</strong>
+          <div className="muted" style={{ fontSize: '0.82rem', marginBottom: '4px' }}>
+            {viewStats.wan_rx_pps} / {viewStats.wan_tx_pps} pps ·{' '}
+            <strong>{viewStats.conntrack_count}</strong>/{tel?.conntrack_max ?? 0} ct
+          </div>
+          <div className="muted" style={{ fontSize: '0.82rem' }}>
+            {t('socketsLabel')}: <strong>{viewStats.sockets_used}</strong> (TCP {tel?.tcp_inuse ?? 0}, TW {tel?.tcp_time_wait ?? 0}, UDP {tel?.udp_inuse ?? 0}) ·{' '}
+            {t('domainsCount')}: <strong>{routing?.refilter_domain_count ?? 0}</strong>
           </div>
         </div>
 
         <div className="m3-card">
           <div className="card-header">
             <h3 className="card-title">{t('hwTelemetry')}</h3>
-            <span className="chip">Load {tel?.loadavg_1m ?? '0.00'}</span>
+            <span className="chip chip-primary">
+              CPU {viewStats.cpu_usage_pct.toFixed(1)}% · softirq {viewStats.cpu_softirq_pct.toFixed(1)}%
+            </span>
           </div>
           <div style={{ fontSize: '1.35rem', fontWeight: 700, marginBottom: '6px' }}>
-            {tel?.soc_temp_mc != null ? `${(tel.soc_temp_mc / 1000).toFixed(1)} °C` : '— °C'}
+            {viewStats.soc_temp_mc != null ? `${(viewStats.soc_temp_mc / 1000).toFixed(1)} °C` : '— °C'}
           </div>
-          <div className="muted">
+          <div className="muted" style={{ fontSize: '0.82rem', marginBottom: '4px' }}>
+            Load: <strong>{tel?.loadavg_1m ?? '0.00'}</strong> / {tel?.loadavg_5m ?? '0.00'} / {tel?.loadavg_15m ?? '0.00'}
+          </div>
+          <div className="muted" style={{ fontSize: '0.82rem' }}>
             Flash free: <strong>{tel ? `${Math.round(tel.flash_free_kib / 1024)} MiB` : '—'}</strong> ·
             Uptime: {tel ? `${Math.floor(tel.uptime_secs / 60)}m` : '—'}
           </div>

@@ -17,6 +17,9 @@ pub use engine::{
     LogRing, SupervisorSnapshot,
 };
 pub use error::CoreError;
-pub use fetch::{connect_via_socks5, fetch_text_limited, probe_tcp_latency};
+pub use fetch::{
+    connect_via_socks5, fetch_text_limited, probe_tcp_latency, probe_url_via_socks5,
+    ProxyProbeResult,
+};
 pub use parser::{evaluate_guardrails, parse_node_uri, parse_subscription_payload, ParseOutcome};
 pub use secret::{mask_url_secrets, redact_log_line, RedactedSecret, UNCHANGED_SENTINEL};

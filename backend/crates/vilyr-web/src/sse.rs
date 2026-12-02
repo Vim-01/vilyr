@@ -27,6 +27,14 @@ pub enum SseMessage {
         vilyrd_rss_kib: u64,
         core_rss_kib: u64,
         conntrack_count: u64,
+        cpu_usage_pct: f32,
+        cpu_softirq_pct: f32,
+        swap_used_kib: u64,
+        sockets_used: u64,
+        wan_rx_kbps: u64,
+        wan_tx_kbps: u64,
+        core_fds: u64,
+        soc_temp_mc: Option<i64>,
     },
 }
 

@@ -6,7 +6,9 @@ use crate::state::{
     engine_compatible_with_mode, node_compatible_with_config, validate_bin_path, validate_tuning,
     AppState,
 };
-use crate::telemetry::{collect_telemetry, discover_lan_devices, LanDevice, SystemTelemetry};
+use crate::telemetry::{
+    collect_telemetry, discover_lan_devices, LanDevice, SystemTelemetry, TelemetrySummary,
+};
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -23,10 +25,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use vilyr_core::config::now_unix_secs;
 use vilyr_core::{
     build_engine_env, engine_binary_path, evaluate_guardrails, fetch_text_limited,
-    mask_url_secrets, parse_subscription_payload, probe_tcp_latency, redact_log_line,
-    render_core_config, validate_node, AccessSettings, AppConfig, CustomRule, DeviceMode,
-    DeviceRule, EngineKind, EngineTuning, NodeConfig, RoutingConfig, RoutingPreset, RuleAction,
-    RuleKind, SnapshotMeta, SubscriptionConfig, SupervisorSnapshot, TproxyMode,
+    mask_url_secrets, parse_subscription_payload, probe_tcp_latency, probe_url_via_socks5,
+    redact_log_line, render_core_config, validate_node, AccessSettings, AppConfig, CoreStatus,
+    CustomRule, DeviceMode, DeviceRule, EngineKind, EngineTuning, NodeConfig, ProxyProbeResult,
+    RoutingConfig, RoutingPreset, RuleAction, RuleKind, SnapshotMeta, SubscriptionConfig,
+    SupervisorSnapshot, TproxyMode,
 };
 use vilyr_routing::{is_valid_mac, KernelCapabilities, RouteTraceResult, SysctlState};
 
@@ -69,6 +72,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/bypass", post(set_bypass))
         .route("/activation/confirm", post(confirm_activation))
         .route("/activation/revert", post(revert_activation))
+        .route("/activation/probe", post(probe_activation))
         .route("/nodes", get(list_nodes).post(add_node))
         .route("/nodes/parse", post(parse_nodes_handler))
         .route("/nodes/import-uri", post(import_uri_handler))
@@ -104,6 +108,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/import", post(import_config))
         .route("/system/access", put(update_access))
         .route("/diagnostics/telemetry", get(get_telemetry))
+        .route("/diagnostics/telemetry/summary", get(get_telemetry_summary))
         .route("/diagnostics/self-check", post(run_self_check))
         .route("/diagnostics/bundle", get(get_diagnostic_bundle))
         .route("/logs", get(get_recent_logs))
@@ -368,6 +373,97 @@ async fn revert_activation(
     } else {
         Ok(Json(serde_json::json!({ "reverted": false })))
     }
+}
+
+#[derive(Serialize)]
+struct ActivationProbeReport {
+    ok: bool,
+    checks: Vec<ProxyProbeResult>,
+    summary_ttfb_ms: u64,
+    summary_bytes: usize,
+    summary_speed_mbps: f64,
+    error: Option<String>,
+}
+
+async fn probe_activation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ActivationProbeReport>, WebError> {
+    let _sess = require_auth(&state, &headers, true).await?;
+    let (bypass_enabled, socks_port, has_node) = {
+        let cfg = state.config.read().await;
+        (
+            cfg.bypass_enabled,
+            cfg.tuning.socks_port,
+            cfg.active_node().is_some(),
+        )
+    };
+    if bypass_enabled || !has_node {
+        return Ok(Json(ActivationProbeReport {
+            ok: false,
+            checks: Vec::new(),
+            summary_ttfb_ms: 0,
+            summary_bytes: 0,
+            summary_speed_mbps: 0.0,
+            error: Some("bypass enabled or no active node selected".into()),
+        }));
+    }
+
+    let sup = state.supervisor.snapshot().await;
+    if sup.status != CoreStatus::Running {
+        return Ok(Json(ActivationProbeReport {
+            ok: false,
+            checks: Vec::new(),
+            summary_ttfb_ms: 0,
+            summary_bytes: 0,
+            summary_speed_mbps: 0.0,
+            error: Some(format!("core is not running ({:?})", sup.status)),
+        }));
+    }
+
+    let socks_addr = format!("127.0.0.1:{socks_port}");
+    let fast = probe_url_via_socks5(
+        "https://www.youtube.com/generate_204",
+        &socks_addr,
+        4096,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut heavy = probe_url_via_socks5(
+        "https://www.youtube.com/",
+        &socks_addr,
+        512 * 1024,
+        Duration::from_secs(8),
+    )
+    .await;
+    if !heavy.ok {
+        let cf = probe_url_via_socks5(
+            "https://speed.cloudflare.com/__down?bytes=524288",
+            &socks_addr,
+            512 * 1024,
+            Duration::from_secs(8),
+        )
+        .await;
+        if cf.ok {
+            heavy = cf;
+        }
+    }
+
+    let ok = fast.ok && heavy.ok;
+    let error = if ok {
+        None
+    } else {
+        fast.error.clone().or_else(|| heavy.error.clone())
+    };
+    Ok(Json(ActivationProbeReport {
+        ok,
+        summary_ttfb_ms: fast.ttfb_ms,
+        summary_bytes: heavy.bytes_read,
+        summary_speed_mbps: heavy.speed_mbps,
+        checks: vec![fast, heavy],
+        error,
+    }))
 }
 
 // --- Nodes & Subscriptions ---
@@ -1378,7 +1474,20 @@ async fn get_telemetry(
 ) -> Result<Json<SystemTelemetry>, WebError> {
     let _sess = require_auth(&state, &headers, false).await?;
     let sup = state.supervisor.snapshot().await;
-    Ok(Json(collect_telemetry(sup.pid, state.store.state_dir())))
+    let dir = state.store.state_dir().to_path_buf();
+    let mut hist = state.telemetry.lock().await;
+    Ok(Json(hist.latest_or_record(sup.pid, &dir)))
+}
+
+async fn get_telemetry_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<TelemetrySummary>, WebError> {
+    let _sess = require_auth(&state, &headers, false).await?;
+    let sup = state.supervisor.snapshot().await;
+    let dir = state.store.state_dir().to_path_buf();
+    let mut hist = state.telemetry.lock().await;
+    Ok(Json(hist.summary(sup.pid, &dir)))
 }
 
 #[derive(Serialize)]
@@ -2206,6 +2315,67 @@ mod tests {
         validate_bin_path("/usr/local/bin/xray-custom_v2").expect("xray fork valid");
         validate_bin_path("/opt/xray-fork").expect("opt xray fork valid");
         assert!(validate_bin_path("/usr/bin/xray-bad/../../sh").is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn telemetry_summary_and_activation_probe_endpoints_work() {
+        let (st, dir) = test_state("telemetry_probe");
+        let app = build_router(st.clone());
+
+        let mut lan_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/setup")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"username":"admin","password":"strongpassword1"}"#,
+            ))
+            .expect("req");
+        lan_req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:40000".parse::<SocketAddr>().expect("sa"),
+        ));
+        let setup_resp = app.clone().oneshot(lan_req).await.expect("oneshot");
+        let cookie = setup_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("cookie")
+            .to_str()
+            .expect("str")
+            .split(';')
+            .next()
+            .expect("kv")
+            .to_string();
+        let csrf = body_json(setup_resp).await["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .to_string();
+
+        let sum_req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/diagnostics/telemetry/summary")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("req");
+        let sum_resp = app.clone().oneshot(sum_req).await.expect("sum");
+        assert_eq!(sum_resp.status(), StatusCode::OK);
+        let sum_json = body_json(sum_resp).await;
+        assert!(sum_json["sample_count"].as_u64().unwrap_or(0) >= 1);
+        assert!(sum_json["live"]["mem_total_kib"].as_u64().unwrap_or(0) > 0);
+        assert!(sum_json["peak"]["mem_available_kib"].as_u64().unwrap_or(0) > 0);
+
+        let probe_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/activation/probe")
+            .header(header::COOKIE, &cookie)
+            .header("x-csrf-token", &csrf)
+            .body(Body::empty())
+            .expect("req");
+        let probe_resp = app.oneshot(probe_req).await.expect("probe");
+        assert_eq!(probe_resp.status(), StatusCode::OK);
+        let probe_json = body_json(probe_resp).await;
+        assert_eq!(probe_json["ok"], false);
+        assert!(probe_json["error"].as_str().is_some());
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.6] - 2026-12-02
+
+### Added
+- Synthetic tunnel activation probe (`POST /api/v1/activation/probe`) streaming a lightweight 204 latency check + up to 512 KiB payload benchmark through SOCKS5 directly inside the 30-second Dead-Man's-Switch confirmation banner.
+- Extended router telemetry ring history (`GET /api/v1/diagnostics/telemetry/summary`) with `Live / 1m / 5m / 15m / Avg / Peak` windows on the Overview dashboard covering CPU %, `softirq %`, Load `1m/5m/15m`, `MemAvailable`, `vilyrd`/`xray` RSS & open FDs, `zram` Swap, WAN `RX/TX Mbps & pps`, Conntrack, sockets (`used / TCP / TW / UDP`), and SoC temperature.
+
+### Fixed
+- Cleared the pre-filled `'admin'` username value on the login form (`AuthGate.tsx`) and added `name="username"` / `name="password"` attributes so browser password managers populate saved credentials properly.
+
 ## [0.1.5] - 2026-12-02
 
 ### Fixed

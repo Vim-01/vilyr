@@ -17,7 +17,7 @@ import { SEED_PRESETS } from '../theme/m3Theme';
 import type { Language, ThemeSeed } from '../types';
 
 export function AuthGate({ initialized }: { initialized: boolean }): JSX.Element {
-  const [username, setUsername] = useState('admin');
+  const [username, setUsername] = useState(initialized ? '' : 'admin');
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -100,11 +100,12 @@ export function AuthGate({ initialized }: { initialized: boolean }): JSX.Element
           {initialized ? t('loginDesc') : t('setupDesc')}
         </p>
 
-        <form onSubmit={handleSubmit}>
+        <form method="post" onSubmit={handleSubmit}>
           <div className="field">
             <label for="auth-user">{t('username')}</label>
             <input
               id="auth-user"
+              name="username"
               className="m3-input"
               value={username}
               onInput={(e) => setUsername((e.target as HTMLInputElement).value)}
@@ -118,6 +119,7 @@ export function AuthGate({ initialized }: { initialized: boolean }): JSX.Element
             <div style={{ display: 'flex', gap: '8px' }}>
               <input
                 id="auth-pass"
+                name="password"
                 type={showPass ? 'text' : 'password'}
                 className="m3-input"
                 value={password}
@@ -160,8 +162,8 @@ export function AuthGate({ initialized }: { initialized: boolean }): JSX.Element
             </div>
           </div>
 
-          <RippleButton type="submit" disabled={busy} className="" variant="filled">
-            {busy ? '...' : initialized ? t('signIn') : t('createAdmin')}
+          <RippleButton type="submit" loading={busy} disabled={busy} className="" variant="filled">
+            {initialized ? t('signIn') : t('createAdmin')}
           </RippleButton>
         </form>
       </div>

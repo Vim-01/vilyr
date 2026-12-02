@@ -2,6 +2,7 @@ use crate::auth::AuthManager;
 use crate::error::WebError;
 use crate::rollback::{RollbackState, RollbackStatusView, DEFAULT_ROLLBACK_WINDOW};
 use crate::sse::{SseHub, SseMessage};
+use crate::telemetry::TelemetryHistory;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +32,7 @@ pub struct AppState {
     pub rollback: Arc<Mutex<RollbackState>>,
     pub mutation_lock: Arc<Mutex<()>>,
     pub sse: Arc<SseHub>,
+    pub telemetry: Arc<Mutex<TelemetryHistory>>,
     pub shutdown: watch::Sender<bool>,
     pub dry_run_core_on_switch: bool,
     pub rollback_window: Duration,
@@ -73,6 +75,7 @@ impl AppState {
             rollback: Arc::new(Mutex::new(RollbackState::default())),
             mutation_lock: Arc::new(Mutex::new(())),
             sse: Arc::new(SseHub::new()),
+            telemetry: Arc::new(Mutex::new(TelemetryHistory::new())),
             shutdown,
             dry_run_core_on_switch,
             rollback_window: DEFAULT_ROLLBACK_WINDOW,

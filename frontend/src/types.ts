@@ -285,6 +285,75 @@ export interface SystemTelemetry {
   flash_total_kib: number;
   loadavg_1m: string;
   uptime_secs: number;
+  swap_total_kib?: number;
+  swap_used_kib?: number;
+  slab_kib?: number;
+  cpu_usage_pct?: number;
+  cpu_softirq_pct?: number;
+  loadavg_5m?: string;
+  loadavg_15m?: string;
+  wan_iface?: string;
+  wan_rx_kbps?: number;
+  wan_tx_kbps?: number;
+  wan_rx_pps?: number;
+  wan_tx_pps?: number;
+  sockets_used?: number;
+  tcp_time_wait?: number;
+  tcp_orphan?: number;
+  udp_inuse?: number;
+  vilyrd_fds?: number;
+  core_fds?: number;
+}
+
+export type TelemetryWindowKey = 'live' | 'm1' | 'm5' | 'm15' | 'all_avg' | 'peak';
+
+export interface TelemetryWindowStats {
+  cpu_usage_pct: number;
+  cpu_softirq_pct: number;
+  mem_available_kib: number;
+  mem_used_kib: number;
+  vilyrd_rss_kib: number;
+  core_rss_kib: number;
+  swap_used_kib: number;
+  conntrack_count: number;
+  sockets_used: number;
+  core_fds: number;
+  vilyrd_fds: number;
+  wan_rx_kbps: number;
+  wan_tx_kbps: number;
+  wan_rx_pps: number;
+  wan_tx_pps: number;
+  soc_temp_mc?: number;
+}
+
+export interface TelemetrySummary {
+  live: SystemTelemetry;
+  sample_count: number;
+  m1: TelemetryWindowStats;
+  m5: TelemetryWindowStats;
+  m15: TelemetryWindowStats;
+  all_avg: TelemetryWindowStats;
+  peak: TelemetryWindowStats;
+}
+
+export interface ProxyProbeResult {
+  ok: boolean;
+  target: string;
+  http_status?: number;
+  ttfb_ms: number;
+  total_ms: number;
+  bytes_read: number;
+  speed_mbps: number;
+  error?: string;
+}
+
+export interface ActivationProbeReport {
+  ok: boolean;
+  checks: ProxyProbeResult[];
+  summary_ttfb_ms: number;
+  summary_bytes: number;
+  summary_speed_mbps: number;
+  error?: string;
 }
 
 export interface SelfCheckItem {

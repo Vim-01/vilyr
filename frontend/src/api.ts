@@ -1,5 +1,6 @@
 import type {
   AccessSettings,
+  ActivationProbeReport,
   CustomRule,
   DeviceMode,
   DeviceRule,
@@ -24,6 +25,7 @@ import type {
   SupervisorSnapshot,
   SysctlState,
   SystemTelemetry,
+  TelemetrySummary,
 } from './types';
 
 let csrfToken: string | null = null;
@@ -92,6 +94,7 @@ export const api = {
   setBypass: (enabled: boolean) => request<{ bypass_enabled: boolean }>('POST', '/bypass', { enabled }),
   confirmActivation: () => request<RollbackStatusView>('POST', '/activation/confirm', {}),
   revertActivation: () => request<{ reverted: boolean }>('POST', '/activation/revert', {}),
+  probeActivation: () => request<ActivationProbeReport>('POST', '/activation/probe', {}),
   restartCore: () => request<SupervisorSnapshot>('POST', '/core/restart', {}),
 
   getNodes: () => request<NodesListResponse>('GET', '/nodes'),
@@ -153,6 +156,7 @@ export const api = {
   updateAccess: (access: AccessSettings) => request<AccessSettings>('PUT', '/system/access', access),
 
   getTelemetry: () => request<SystemTelemetry>('GET', '/diagnostics/telemetry'),
+  getTelemetrySummary: () => request<TelemetrySummary>('GET', '/diagnostics/telemetry/summary'),
   runSelfCheck: () => request<SelfCheckReport>('POST', '/diagnostics/self-check', {}),
   getBundle: () => request<Record<string, unknown>>('GET', '/diagnostics/bundle'),
   getLogs: (limit = 200) => request<{ lines: string[] }>('GET', `/logs?limit=${limit}`),
@@ -167,6 +171,14 @@ export interface SseHandlers {
     vilyrd_rss_kib: number;
     core_rss_kib: number;
     conntrack_count: number;
+    cpu_usage_pct?: number;
+    cpu_softirq_pct?: number;
+    swap_used_kib?: number;
+    sockets_used?: number;
+    wan_rx_kbps?: number;
+    wan_tx_kbps?: number;
+    core_fds?: number;
+    soc_temp_mc?: number | null;
   }) => void;
 }
 

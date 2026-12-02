@@ -3,7 +3,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
 import { t } from '../i18n';
 import { applyRollbackUpdate, notify, refreshAll, rollbackBanner, toasts } from '../store';
-import type { CoreStatus } from '../types';
+import type { ActivationProbeReport, CoreStatus } from '../types';
 
 export type ButtonVariant = 'filled' | 'tonal' | 'outlined' | 'text' | 'danger';
 
@@ -191,6 +191,51 @@ export function CoreStatusChip({
 export function RollbackBanner(): JSX.Element | null {
   const rb = rollbackBanner.value;
   const [busyAction, setBusyAction] = useState<'confirm' | 'revert' | null>(null);
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [probeRes, setProbeRes] = useState<ActivationProbeReport | null>(null);
+
+  const runProbe = async (cancelledRef?: { cancelled: boolean }) => {
+    setProbeBusy(true);
+    try {
+      const res = await api.probeActivation();
+      if (!cancelledRef?.cancelled) {
+        setProbeRes(res);
+      }
+    } catch (err) {
+      if (!cancelledRef?.cancelled) {
+        setProbeRes({
+          ok: false,
+          checks: [],
+          summary_ttfb_ms: 0,
+          summary_bytes: 0,
+          summary_speed_mbps: 0,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      if (!cancelledRef?.cancelled) {
+        setProbeBusy(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!rb.pending) {
+      setProbeRes(null);
+      setProbeBusy(false);
+      return;
+    }
+    const state = { cancelled: false };
+    setProbeRes(null);
+    const timer = window.setTimeout(() => {
+      void runProbe(state);
+    }, 600);
+    return () => {
+      state.cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [rb.pending, rb.reason]);
+
   if (!rb.pending) return null;
 
   const pct = Math.max(0, Math.min(100, (rb.remaining_secs / 30) * 100));
@@ -225,7 +270,7 @@ export function RollbackBanner(): JSX.Element | null {
 
   return (
     <div className="rollback-banner" role="alert">
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: '1 1 320px' }}>
         <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
           <circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" stroke-opacity="0.24" stroke-width="4" />
           <circle
@@ -249,9 +294,36 @@ export function RollbackBanner(): JSX.Element | null {
             {t('rollbackDesc')} <strong>{rb.remaining_secs}s</strong>
             {rb.reason ? ` (${rb.reason})` : ''}
           </div>
+          <div className="chip-row" style={{ marginTop: '6px' }}>
+            {probeBusy && (
+              <span className="chip chip-primary">
+                <span className="btn-spinner" aria-hidden="true" /> {t('probeRunning')}
+              </span>
+            )}
+            {!probeBusy && probeRes?.ok && (
+              <span className="chip chip-success">
+                ✓ {t('probeOk')}: TTFB {probeRes.summary_ttfb_ms} ms ·{' '}
+                {Math.round(probeRes.summary_bytes / 1024)} KiB ({probeRes.summary_speed_mbps.toFixed(1)} Mbps)
+              </span>
+            )}
+            {!probeBusy && probeRes && !probeRes.ok && (
+              <span className="chip chip-error">
+                ⚠ {t('probeFail')}: {probeRes.error ?? 'error'}
+              </span>
+            )}
+          </div>
         </div>
       </div>
       <div className="chip-row">
+        <RippleButton
+          variant="tonal"
+          size="sm"
+          loading={probeBusy}
+          disabled={busyAction !== null || probeBusy}
+          onClick={() => void runProbe()}
+        >
+          {t('probeRetest')}
+        </RippleButton>
         <RippleButton
           variant="outlined"
           size="sm"
