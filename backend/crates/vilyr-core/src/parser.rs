@@ -349,16 +349,38 @@ fn parse_vless(rest: &str) -> Result<NodeConfig, CoreError> {
         None
     };
 
-    let xhttp_extra = match params.get("extra").filter(|s| !s.trim().is_empty()) {
+    let mut xhttp_extra = match params.get("extra").filter(|s| !s.trim().is_empty()) {
         Some(extra_raw) => Some(parse_xhttp_extra(extra_raw)?),
         None => None,
     };
+    if transport == TransportKind::Xhttp {
+        if let Some(xpad) = params
+            .get("x_padding_bytes")
+            .or_else(|| params.get("xPaddingBytes"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            let ex = xhttp_extra.get_or_insert_with(XhttpExtra::default);
+            if ex.x_padding_bytes.is_none() {
+                ex.x_padding_bytes = Some(xpad.clone());
+            }
+        }
+    }
 
     let security = params
         .get("security")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "none".to_string());
-    let sni = params.get("sni").cloned().unwrap_or_default();
+    let path = params
+        .get("path")
+        .or_else(|| params.get("serviceName"))
+        .filter(|s| !s.is_empty())
+        .cloned();
+    let host = params.get("host").filter(|s| !s.is_empty()).cloned();
+    let sni = match params.get("sni").filter(|s| !s.trim().is_empty()).cloned() {
+        Some(v) => v,
+        None if security == "tls" => host.clone().unwrap_or_else(|| parts.host.clone()),
+        None => String::new(),
+    };
     let fingerprint = params
         .get("fp")
         .filter(|s| !s.is_empty())
@@ -400,13 +422,6 @@ fn parse_vless(rest: &str) -> Result<NodeConfig, CoreError> {
             .cloned(),
     };
 
-    let path = params
-        .get("path")
-        .or_else(|| params.get("serviceName"))
-        .filter(|s| !s.is_empty())
-        .cloned();
-    let host = params.get("host").filter(|s| !s.is_empty()).cloned();
-
     let mut node = NodeConfig {
         id: next_node_id("vless", &parts.host, parts.port),
         name,
@@ -439,9 +454,17 @@ fn parse_vless(rest: &str) -> Result<NodeConfig, CoreError> {
 struct RawXhttpExtra {
     #[serde(default)]
     headers: BTreeMap<String, String>,
-    x_padding_bytes: Option<String>,
+    x_padding_bytes: Option<serde_json::Value>,
     #[serde(default)]
     x_padding_obfs_mode: bool,
+    x_padding_header: Option<String>,
+    x_padding_key: Option<String>,
+    x_padding_method: Option<String>,
+    x_padding_placement: Option<String>,
+    uplink_data_placement: Option<String>,
+    uplink_data_key: Option<String>,
+    uplink_data_header: Option<String>,
+    uplink_chunk_size: Option<serde_json::Value>,
     #[serde(default, rename = "noGRPCHeader")]
     no_grpc_header: bool,
     #[serde(default, rename = "noSSEHeader")]
@@ -514,10 +537,28 @@ fn parse_xhttp_extra(raw: &str) -> Result<XhttpExtra, CoreError> {
         }))
     });
 
+    let x_padding_bytes = parsed.x_padding_bytes.and_then(|v| match v {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+
+    let non_empty_str = |v: Option<String>| -> Option<String> {
+        v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+
     Ok(XhttpExtra {
         headers: parsed.headers,
-        x_padding_bytes: parsed.x_padding_bytes,
+        x_padding_bytes,
         x_padding_obfs_mode: parsed.x_padding_obfs_mode,
+        x_padding_header: non_empty_str(parsed.x_padding_header),
+        x_padding_key: non_empty_str(parsed.x_padding_key),
+        x_padding_method: non_empty_str(parsed.x_padding_method),
+        x_padding_placement: non_empty_str(parsed.x_padding_placement),
+        uplink_data_placement: non_empty_str(parsed.uplink_data_placement),
+        uplink_data_key: non_empty_str(parsed.uplink_data_key),
+        uplink_data_header: non_empty_str(parsed.uplink_data_header),
+        uplink_chunk_size: parse_u32_opt(parsed.uplink_chunk_size),
         no_grpc_header: parsed.no_grpc_header,
         no_sse_header: parsed.no_sse_header,
         sc_max_each_post_bytes: parse_u32_opt(parsed.sc_max_each_post_bytes),
@@ -527,7 +568,7 @@ fn parse_xhttp_extra(raw: &str) -> Result<XhttpExtra, CoreError> {
             serde_json::Value::String(s) => s,
             other => other.to_string(),
         }),
-        xmux: parsed.xmux,
+        xmux: parsed.xmux.filter(|x| !x.is_empty()),
         download_settings,
     })
 }
@@ -685,5 +726,36 @@ mod tests {
         assert_eq!(outcome.nodes.len(), 2);
         assert_eq!(outcome.nodes[0].name, "Node1");
         assert_eq!(outcome.nodes[1].name, "Node2");
+    }
+
+    #[test]
+    fn parses_xhttp_mixed_int_xmux_and_tokenish_padding_in_subscription() {
+        let extra = r#"{"mode":"packet-up","scMinPostsIntervalMs":"0","xPaddingBytes":"10-250","xPaddingHeader":"Referer","xPaddingKey":"ref_id","xPaddingMethod":"tokenish","xPaddingObfsMode":true,"xmux":{"cMaxReuseTimes":0,"hKeepAlivePeriod":30,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","maxConcurrency":"","maxConnections":"3"}}"#;
+        let encoded_extra =
+            percent_encoding::utf8_percent_encode(extra, percent_encoding::NON_ALPHANUMERIC);
+        let xhttp_tls = format!(
+            "vless://00000000-0000-4000-8000-000000000001@edge.example.com:443?encryption=none&extra={encoded_extra}&host=edge.example.com&mode=packet-up&path=%2Fapi%2Fv1%2Fupdate&security=tls&type=xhttp#Edge%20XHTTP"
+        );
+        let hy2 = "hy2://dummy-secret@edge.example.com:443?alpn=h3&fp=firefox&obfs=salamander&obfs-password=dummy-obfs&security=tls&sni=edge.example.com#Edge%20HY2";
+        let payload = format!("{xhttp_tls}\n{hy2}\n");
+        let b64 = STANDARD.encode(payload);
+
+        let outcome = parse_subscription_payload(&b64).expect("parse mixed subscription");
+        assert!(outcome.errors.is_empty(), "errors: {:?}", outcome.errors);
+        assert_eq!(outcome.nodes.len(), 2);
+        let n0 = &outcome.nodes[0];
+        assert_eq!(n0.transport, TransportKind::Xhttp);
+        assert_eq!(n0.xhttp_mode, Some(XhttpMode::PacketUp));
+        assert_eq!(n0.tls.security, "tls");
+        assert_eq!(n0.tls.sni, "edge.example.com");
+        let ex = n0.xhttp_extra.as_ref().expect("xhttp_extra");
+        assert_eq!(ex.x_padding_header.as_deref(), Some("Referer"));
+        assert_eq!(ex.x_padding_key.as_deref(), Some("ref_id"));
+        assert_eq!(ex.x_padding_method.as_deref(), Some("tokenish"));
+        let xm = ex.xmux.as_ref().expect("xmux");
+        assert_eq!(xm.c_max_reuse_times.as_deref(), Some("0"));
+        assert_eq!(xm.max_concurrency, None);
+        assert_eq!(xm.max_connections.as_deref(), Some("3"));
+        assert_eq!(xm.h_keep_alive_period, Some(30));
     }
 }

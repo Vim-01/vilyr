@@ -42,6 +42,14 @@ export interface XhttpExtra {
   headers?: Record<string, string>;
   xPaddingBytes?: string;
   xPaddingObfsMode?: boolean;
+  xPaddingHeader?: string;
+  xPaddingKey?: string;
+  xPaddingMethod?: string;
+  xPaddingPlacement?: string;
+  uplinkDataPlacement?: string;
+  uplinkDataKey?: string;
+  uplinkDataHeader?: string;
+  uplinkChunkSize?: number;
   noGRPCHeader?: boolean;
   noSSEHeader?: boolean;
   scMaxEachPostBytes?: number;

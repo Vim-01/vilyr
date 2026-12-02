@@ -176,6 +176,26 @@ export function OverviewView(): JSX.Element {
         </section>
       )}
 
+      {/* Empty re:filter Warning Card when selective preset has 0 domains */}
+      {nodes.length > 0 && routing?.preset === 'selective_refilter' && routing.refilter_domain_count === 0 && (
+        <section className="m3-card m3-card-elevated" style={{ borderColor: 'var(--md-error)' }}>
+          <div className="row-between">
+            <div style={{ flex: '1 1 280px' }}>
+              <div className="chip-row" style={{ marginBottom: '6px' }}>
+                <span className="chip chip-warning">
+                  <IconWarning size={14} /> re:filter = 0
+                </span>
+              </div>
+              <div style={{ fontWeight: 700, marginBottom: '4px' }}>{t('refilterEmptyTitle')}</div>
+              <div className="muted" style={{ fontSize: '0.84rem' }}>{t('refilterEmptyHint')}</div>
+            </div>
+            <RippleButton variant="filled" disabled={busySync} onClick={handleSyncRefilter}>
+              <IconRefresh size={16} /> {t('downloadRefilter')}
+            </RippleButton>
+          </div>
+        </section>
+      )}
+
       {/* Telemetry Bento Grid */}
       <section className="grid-3">
         <div className="m3-card">

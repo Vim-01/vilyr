@@ -394,6 +394,30 @@ fn render_xhttp_extra(extra: &XhttpExtra) -> Value {
     if extra.x_padding_obfs_mode {
         obj.insert("xPaddingObfsMode".into(), Value::Bool(true));
     }
+    if let Some(v) = &extra.x_padding_header {
+        obj.insert("xPaddingHeader".into(), Value::String(v.clone()));
+    }
+    if let Some(v) = &extra.x_padding_key {
+        obj.insert("xPaddingKey".into(), Value::String(v.clone()));
+    }
+    if let Some(v) = &extra.x_padding_method {
+        obj.insert("xPaddingMethod".into(), Value::String(v.clone()));
+    }
+    if let Some(v) = &extra.x_padding_placement {
+        obj.insert("xPaddingPlacement".into(), Value::String(v.clone()));
+    }
+    if let Some(v) = &extra.uplink_data_placement {
+        obj.insert("uplinkDataPlacement".into(), Value::String(v.clone()));
+    }
+    if let Some(v) = &extra.uplink_data_key {
+        obj.insert("uplinkDataKey".into(), Value::String(v.clone()));
+    }
+    if let Some(v) = &extra.uplink_data_header {
+        obj.insert("uplinkDataHeader".into(), Value::String(v.clone()));
+    }
+    if let Some(v) = extra.uplink_chunk_size {
+        obj.insert("uplinkChunkSize".into(), json!(v));
+    }
     if extra.no_grpc_header {
         obj.insert("noGRPCHeader".into(), Value::Bool(true));
     }
@@ -413,8 +437,10 @@ fn render_xhttp_extra(extra: &XhttpExtra) -> Value {
         obj.insert("scStreamUpServerSecs".into(), Value::String(v.clone()));
     }
     if let Some(xmux) = &extra.xmux {
-        if let Ok(val) = serde_json::to_value(xmux) {
-            obj.insert("xmux".into(), val);
+        if !xmux.is_empty() {
+            if let Ok(val) = serde_json::to_value(xmux) {
+                obj.insert("xmux".into(), val);
+            }
         }
     }
     if let Some(dl) = extra.download_settings.as_deref() {

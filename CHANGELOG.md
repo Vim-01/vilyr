@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.1] - 2026-12-02
+
+### Added
+- Background subscription auto-sync scheduler (`auto_sync_hours`, checked every 5 minutes) with automatic fallback via the active proxy SOCKS5 port and `PUT /api/v1/subscriptions/{id}` endpoint.
+- Explicit `x_padding_header`, `x_padding_key`, `x_padding_method`, `x_padding_placement`, and `uplink_data_*` support in `XhttpExtra`, plus editable fork binary paths (`xray*`) in `EngineView`.
+- Overview alert card when `selective_refilter` has 0 loaded domains/CIDRs so missing `re:filter` lists are immediately visible and actionable in one click.
+
+### Fixed
+- Mixed integer/empty-string `extra.xmux` fields (such as `"cMaxReuseTimes": 0` and `"maxConcurrency": ""`), numeric `xPaddingBytes`, and `security=tls` SNI defaults when parsing VLESS XHTTP subscription URIs.
+- Surfaced partial subscription `parse_errors` in sync API responses, `last_error`, and UI notifications instead of silently dropping unparsed lines.
+- Allowed safe `xray-*` fork executable names under `/usr/bin/`, `/usr/local/bin/`, and `/opt/` in `validate_bin_path`.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

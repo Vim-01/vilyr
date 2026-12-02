@@ -304,6 +304,28 @@ export function EngineView(): JSX.Element {
                   }
                 />
               </div>
+              <div className="field">
+                <label>{t('xrayBinPathLabel')}</label>
+                <input
+                  className="m3-input mono"
+                  placeholder="/usr/bin/xray"
+                  value={tuningDraft.xray_bin_path}
+                  onInput={(e) =>
+                    setTuningDraft({ ...tuningDraft, xray_bin_path: (e.target as HTMLInputElement).value })
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>{t('xrayRustBinPathLabel')}</label>
+                <input
+                  className="m3-input mono"
+                  placeholder="/usr/bin/xray-rust"
+                  value={tuningDraft.xray_rust_bin_path}
+                  onInput={(e) =>
+                    setTuningDraft({ ...tuningDraft, xray_rust_bin_path: (e.target as HTMLInputElement).value })
+                  }
+                />
+              </div>
             </div>
             <RippleButton type="submit" disabled={busy} variant="filled" size="sm">
               {t('applyTuning')}

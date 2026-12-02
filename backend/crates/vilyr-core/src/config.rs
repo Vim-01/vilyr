@@ -1,6 +1,6 @@
 use crate::error::CoreError;
 use crate::secret::RedactedSecret;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -115,22 +115,108 @@ pub enum XhttpMode {
     StreamUp,
 }
 
+fn deserialize_opt_string_or_int<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(serde_json::Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected string or integer, got {other}"
+        ))),
+    }
+}
+
+fn deserialize_opt_i64_or_string<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_i64()
+            .ok_or_else(|| serde::de::Error::custom("invalid integer for hKeepAlivePeriod"))
+            .map(Some),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<i64>()
+                    .map(Some)
+                    .map_err(|_| serde::de::Error::custom("invalid numeric string"))
+            }
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected integer or numeric string, got {other}"
+        ))),
+    }
+}
+
 /// XMUX connection multiplexing settings inside XHTTP `extra`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct XmuxSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_int"
+    )]
     pub max_concurrency: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_int"
+    )]
     pub max_connections: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_int"
+    )]
     pub c_max_reuse_times: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_int"
+    )]
     pub h_max_request_times: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_string_or_int"
+    )]
     pub h_max_reusable_secs: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_i64_or_string"
+    )]
     pub h_keep_alive_period: Option<i64>,
+}
+
+impl XmuxSettings {
+    /// Returns true if all XMUX fields are unset.
+    pub fn is_empty(&self) -> bool {
+        self.max_concurrency.is_none()
+            && self.max_connections.is_none()
+            && self.c_max_reuse_times.is_none()
+            && self.h_max_request_times.is_none()
+            && self.h_max_reusable_secs.is_none()
+            && self.h_keep_alive_period.is_none()
+    }
 }
 
 /// Optional split-download path configuration for XHTTP `stream-up` / `packet-up`.
@@ -167,6 +253,22 @@ pub struct XhttpExtra {
     pub x_padding_bytes: Option<String>,
     #[serde(default)]
     pub x_padding_obfs_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_padding_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_padding_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_padding_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_padding_placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_data_placement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_data_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_data_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink_chunk_size: Option<u32>,
     #[serde(default, rename = "noGRPCHeader")]
     pub no_grpc_header: bool,
     #[serde(default, rename = "noSSEHeader")]
@@ -657,6 +759,22 @@ struct PersistedXhttpExtra {
     headers: BTreeMap<String, String>,
     x_padding_bytes: Option<String>,
     x_padding_obfs_mode: bool,
+    #[serde(default)]
+    x_padding_header: Option<String>,
+    #[serde(default)]
+    x_padding_key: Option<String>,
+    #[serde(default)]
+    x_padding_method: Option<String>,
+    #[serde(default)]
+    x_padding_placement: Option<String>,
+    #[serde(default)]
+    uplink_data_placement: Option<String>,
+    #[serde(default)]
+    uplink_data_key: Option<String>,
+    #[serde(default)]
+    uplink_data_header: Option<String>,
+    #[serde(default)]
+    uplink_chunk_size: Option<u32>,
     no_grpc_header: bool,
     no_sse_header: bool,
     sc_max_each_post_bytes: Option<u32>,
@@ -744,6 +862,14 @@ impl From<&AppConfig> for PersistedAppConfig {
                         headers: ex.headers.clone(),
                         x_padding_bytes: ex.x_padding_bytes.clone(),
                         x_padding_obfs_mode: ex.x_padding_obfs_mode,
+                        x_padding_header: ex.x_padding_header.clone(),
+                        x_padding_key: ex.x_padding_key.clone(),
+                        x_padding_method: ex.x_padding_method.clone(),
+                        x_padding_placement: ex.x_padding_placement.clone(),
+                        uplink_data_placement: ex.uplink_data_placement.clone(),
+                        uplink_data_key: ex.uplink_data_key.clone(),
+                        uplink_data_header: ex.uplink_data_header.clone(),
+                        uplink_chunk_size: ex.uplink_chunk_size,
                         no_grpc_header: ex.no_grpc_header,
                         no_sse_header: ex.no_sse_header,
                         sc_max_each_post_bytes: ex.sc_max_each_post_bytes,
@@ -822,6 +948,14 @@ impl From<PersistedAppConfig> for AppConfig {
                         headers: ex.headers,
                         x_padding_bytes: ex.x_padding_bytes,
                         x_padding_obfs_mode: ex.x_padding_obfs_mode,
+                        x_padding_header: ex.x_padding_header,
+                        x_padding_key: ex.x_padding_key,
+                        x_padding_method: ex.x_padding_method,
+                        x_padding_placement: ex.x_padding_placement,
+                        uplink_data_placement: ex.uplink_data_placement,
+                        uplink_data_key: ex.uplink_data_key,
+                        uplink_data_header: ex.uplink_data_header,
+                        uplink_chunk_size: ex.uplink_chunk_size,
                         no_grpc_header: ex.no_grpc_header,
                         no_sse_header: ex.no_sse_header,
                         sc_max_each_post_bytes: ex.sc_max_each_post_bytes,

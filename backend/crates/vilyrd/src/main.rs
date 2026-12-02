@@ -3,7 +3,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{error, info, warn};
@@ -16,7 +16,10 @@ use vilyr_routing::{
     build_nft_params, render_vilyr_ruleset, start_dns_forwarder, DryRunNftDriver,
     KernelCapabilities, NftDriver, RoutingState, SysctlManager, SystemNftDriver,
 };
-use vilyr_web::{build_router, collect_telemetry, discover_lan_devices, AppState, SseMessage};
+use vilyr_web::{
+    build_router, collect_telemetry, discover_lan_devices, perform_subscription_sync, AppState,
+    SseMessage,
+};
 
 const DEFAULT_STATE_DIR: &str = "/etc/vilyr";
 
@@ -224,6 +227,69 @@ async fn run_daemon(opts: clap_free_args::DaemonOpts) -> Result<(), Box<dyn std:
                     core_rss_kib: tel.core_rss_kib,
                     conntrack_count: tel.conntrack_count,
                 });
+            }
+        });
+    }
+
+    // Background subscription auto-sync scheduler (checks every 5m after an initial 60s grace window)
+    {
+        let state_sub = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut ticker = tokio::time::interval(Duration::from_secs(300));
+            loop {
+                ticker.tick().await;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let subs = {
+                    let cfg = state_sub.config.read().await;
+                    cfg.subscriptions.clone()
+                };
+                for sub in subs {
+                    if sub.auto_sync_hours == 0 {
+                        continue;
+                    }
+                    let interval_secs = u64::from(sub.auto_sync_hours).saturating_mul(3600);
+                    let due = match sub.last_sync_ts {
+                        Some(ts) => now.saturating_sub(ts) >= interval_secs,
+                        None => true,
+                    };
+                    if !due {
+                        continue;
+                    }
+                    match perform_subscription_sync(&state_sub, &sub.id, false).await {
+                        Ok((count, errs)) => {
+                            info!(
+                                "auto-synced subscription '{}': {count} nodes (warnings={})",
+                                sub.name,
+                                errs.len()
+                            );
+                        }
+                        Err(err) => {
+                            let core_running =
+                                state_sub.supervisor.snapshot().await.status == CoreStatus::Running;
+                            if core_running {
+                                match perform_subscription_sync(&state_sub, &sub.id, true).await {
+                                    Ok((count, errs)) => {
+                                        info!(
+                                            "auto-synced subscription '{}' via active proxy: {count} nodes (warnings={})",
+                                            sub.name,
+                                            errs.len()
+                                        );
+                                    }
+                                    Err(err2) => warn!(
+                                        "auto-sync failed for subscription '{}': {err2}",
+                                        sub.name
+                                    ),
+                                }
+                            } else {
+                                warn!("auto-sync failed for subscription '{}': {err}", sub.name);
+                            }
+                        }
+                    }
+                }
             }
         });
     }

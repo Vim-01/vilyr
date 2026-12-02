@@ -78,7 +78,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/nodes/{id}/activate", post(activate_node))
         .route("/subscriptions", post(add_subscription))
         .route("/subscriptions/{id}/sync", post(sync_subscription))
-        .route("/subscriptions/{id}", delete(delete_subscription))
+        .route(
+            "/subscriptions/{id}",
+            put(update_subscription).delete(delete_subscription),
+        )
         .route("/routing", get(get_routing))
         .route("/routing/preset", put(update_preset))
         .route("/routing/refilter/sync", post(sync_refilter))
@@ -674,11 +677,49 @@ async fn add_subscription(
         last_sync_ts: None,
         last_error: None,
         node_count: 0,
-        auto_sync_hours: req.auto_sync_hours,
+        auto_sync_hours: req.auto_sync_hours.min(168),
     };
     cfg.subscriptions.push(sub.clone());
     state.commit_config_and_routing(cfg).await?;
     Ok(Json(sub))
+}
+
+#[derive(Deserialize)]
+struct UpdateSubscriptionReq {
+    #[serde(default)]
+    name: Option<String>,
+    auto_sync_hours: u32,
+}
+
+async fn update_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateSubscriptionReq>,
+) -> Result<Json<SubscriptionConfig>, WebError> {
+    let _sess = require_auth(&state, &headers, true).await?;
+    if req.auto_sync_hours > 168 {
+        return Err(WebError::BadRequest(
+            "auto_sync_hours must be 0..=168".into(),
+        ));
+    }
+    let _lock = state.mutation_lock.lock().await;
+    let mut cfg = state.config.read().await.clone();
+    let sub_idx = cfg
+        .subscriptions
+        .iter()
+        .position(|s| s.id == id)
+        .ok_or_else(|| WebError::NotFound(format!("subscription '{id}' not found")))?;
+    if let Some(name) = req.name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            cfg.subscriptions[sub_idx].name = trimmed.to_string();
+        }
+    }
+    cfg.subscriptions[sub_idx].auto_sync_hours = req.auto_sync_hours;
+    let updated = cfg.subscriptions[sub_idx].clone();
+    state.commit_config_and_routing(cfg).await?;
+    Ok(Json(updated))
 }
 
 #[derive(Deserialize, Default)]
@@ -687,13 +728,12 @@ struct SyncSubReq {
     via_proxy: bool,
 }
 
-async fn sync_subscription(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    req: Option<Json<SyncSubReq>>,
-) -> Result<Json<serde_json::Value>, WebError> {
-    let _sess = require_auth(&state, &headers, true).await?;
+/// Fetches, parses, and merges nodes for subscription `id`, recording parse warnings without failing valid lines.
+pub async fn perform_subscription_sync(
+    state: &AppState,
+    id: &str,
+    via_proxy: bool,
+) -> Result<(usize, Vec<String>), WebError> {
     let cfg_snap = state.config.read().await.clone();
     let sub = cfg_snap
         .subscriptions
@@ -702,7 +742,7 @@ async fn sync_subscription(
         .ok_or_else(|| WebError::NotFound(format!("subscription '{id}' not found")))?
         .clone();
 
-    let socks_proxy = if req.is_some_and(|r| r.via_proxy) {
+    let socks_proxy = if via_proxy {
         Some(format!("127.0.0.1:{}", cfg_snap.tuning.socks_port))
     } else {
         None
@@ -722,8 +762,9 @@ async fn sync_subscription(
         Ok(text) => {
             let mut outcome = parse_subscription_payload(&text)?;
             let count = outcome.nodes.len();
+            let parse_errors = std::mem::take(&mut outcome.errors);
             let prev_active_sig = cfg.active_node().and_then(|n| {
-                if n.subscription_id.as_deref() == Some(&id) {
+                if n.subscription_id.as_deref() == Some(id) {
                     Some((
                         n.id.clone(),
                         n.protocol,
@@ -737,10 +778,10 @@ async fn sync_subscription(
             });
 
             cfg.nodes
-                .retain(|n| n.subscription_id.as_deref() != Some(&id));
+                .retain(|n| n.subscription_id.as_deref() != Some(id));
             let mut used_ids: HashSet<String> = cfg.nodes.iter().map(|n| n.id.clone()).collect();
             for n in &mut outcome.nodes {
-                n.subscription_id = Some(id.clone());
+                n.subscription_id = Some(id.to_string());
                 if let Some((old_id, proto, addr, port, name)) = &prev_active_sig {
                     if n.protocol == *proto
                         && n.address == *addr
@@ -763,10 +804,14 @@ async fn sync_subscription(
                 }
             }
             cfg.subscriptions[sub_idx].last_sync_ts = Some(now_unix_secs());
-            cfg.subscriptions[sub_idx].last_error = None;
+            cfg.subscriptions[sub_idx].last_error = if parse_errors.is_empty() {
+                None
+            } else {
+                Some(parse_errors.join("; ").chars().take(240).collect())
+            };
             cfg.subscriptions[sub_idx].node_count = count;
             state.commit_config_and_routing(cfg).await?;
-            Ok(Json(serde_json::json!({ "synced_nodes": count })))
+            Ok((count, parse_errors))
         }
         Err(err) => {
             cfg.subscriptions[sub_idx].last_error = Some(err.to_string());
@@ -775,6 +820,21 @@ async fn sync_subscription(
             Err(WebError::Core(err))
         }
     }
+}
+
+async fn sync_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    req: Option<Json<SyncSubReq>>,
+) -> Result<Json<serde_json::Value>, WebError> {
+    let _sess = require_auth(&state, &headers, true).await?;
+    let via_proxy = req.is_some_and(|r| r.via_proxy);
+    let (count, parse_errors) = perform_subscription_sync(&state, &id, via_proxy).await?;
+    Ok(Json(serde_json::json!({
+        "synced_nodes": count,
+        "parse_errors": parse_errors,
+    })))
 }
 
 async fn delete_subscription(
@@ -2106,6 +2166,11 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bin={bad_bin}");
         }
         assert_eq!(st.config.read().await.tuning.xray_bin_path, "/usr/bin/xray");
+
+        // Allow safe xray-* fork binaries under /usr/local/bin/ and /opt/
+        validate_bin_path("/usr/local/bin/xray-custom_v2").expect("xray fork valid");
+        validate_bin_path("/opt/xray-fork").expect("opt xray fork valid");
+        assert!(validate_bin_path("/usr/bin/xray-bad/../../sh").is_err());
 
         let _ = std::fs::remove_dir_all(dir);
     }

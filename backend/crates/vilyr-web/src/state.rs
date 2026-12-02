@@ -263,7 +263,7 @@ pub fn node_compatible_with_config(node: &NodeConfig, cfg: &AppConfig) -> Result
 }
 
 /// Restricts custom core binary paths updated over the web API to allowlisted system prefixes
-/// and exact core executable names (`xray`, `xray-core`, `xray-rust`).
+/// and safe `xray` / `xray-*` fork executable names.
 pub fn validate_bin_path(raw: &str) -> Result<(), WebError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains("..") {
@@ -282,9 +282,16 @@ pub fn validate_bin_path(raw: &str) -> Result<(), WebError> {
             "binary path missing executable name".into(),
         ));
     };
-    if !matches!(name, "xray" | "xray-core" | "xray-rust") {
+    let valid_name = name == "xray"
+        || (name.starts_with("xray-")
+            && name.len() <= 48
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.'));
+    if !valid_name {
         return Err(WebError::BadRequest(
-            "binary filename must be xray, xray-core, or xray-rust".into(),
+            "binary filename must be 'xray' or start with 'xray-' (alphanumeric, '-', '_', '.')"
+                .into(),
         ));
     }
     Ok(())

@@ -107,8 +107,10 @@ export const api = {
 
   addSubscription: (name: string, url: string, auto_sync_hours = 24) =>
     request<SubscriptionConfig>('POST', '/subscriptions', { name, url, auto_sync_hours }),
+  updateSubscription: (id: string, auto_sync_hours: number, name?: string) =>
+    request<SubscriptionConfig>('PUT', `/subscriptions/${encodeURIComponent(id)}`, { name, auto_sync_hours }),
   syncSubscription: (id: string, via_proxy = false) =>
-    request<{ synced_nodes: number }>('POST', `/subscriptions/${encodeURIComponent(id)}/sync`, { via_proxy }),
+    request<{ synced_nodes: number; parse_errors?: string[] }>('POST', `/subscriptions/${encodeURIComponent(id)}/sync`, { via_proxy }),
   deleteSubscription: (id: string) =>
     request<{ deleted: string }>('DELETE', `/subscriptions/${encodeURIComponent(id)}`),
 

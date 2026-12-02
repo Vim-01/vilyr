@@ -32,6 +32,7 @@ export function NodesView(): JSX.Element {
 
   const [subName, setSubName] = useState('');
   const [subUrl, setSubUrl] = useState('');
+  const [subHours, setSubHours] = useState(24);
 
   // Manual form + Edit form share same modal structure cleanly
   const [editNode, setEditNode] = useState<NodeConfig | null>(null);
@@ -212,16 +213,30 @@ export function NodesView(): JSX.Element {
     }
   };
 
+  const handleSyncSub = async (id: string, viaProxy: boolean) => {
+    try {
+      const res = await api.syncSubscription(id, viaProxy);
+      await refreshAll();
+      if (res.parse_errors && res.parse_errors.length > 0) {
+        notify(`Synced ${res.synced_nodes} node(s); warnings: ${res.parse_errors.join('; ')}`, true);
+      } else {
+        notify(`Synced ${res.synced_nodes} node(s)`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
   const handleAddSub = async (e: Event) => {
     e.preventDefault();
     if (!subName.trim() || !subUrl.trim()) return;
     setBusy(true);
     try {
-      const sub = await api.addSubscription(subName.trim(), subUrl.trim());
+      const sub = await api.addSubscription(subName.trim(), subUrl.trim(), subHours);
       setSubName('');
       setSubUrl('');
-      await api.syncSubscription(sub.id, false).catch(() => null);
-      await refreshAll();
+      setSubHours(24);
+      await handleSyncSub(sub.id, false);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -266,17 +281,35 @@ export function NodesView(): JSX.Element {
                   {s.last_error && <span className="chip chip-error">{s.last_error}</span>}
                 </div>
                 <div className="chip-row">
+                  <select
+                    className="m3-select"
+                    aria-label={t('subAutoSync')}
+                    style={{ width: 'auto', padding: '5px 10px', fontSize: '0.8rem' }}
+                    value={s.auto_sync_hours}
+                    onChange={(e) =>
+                      api
+                        .updateSubscription(s.id, Number((e.target as HTMLSelectElement).value))
+                        .then(refreshAll)
+                        .catch((err) => notify(String(err), true))
+                    }
+                  >
+                    <option value={0}>{t('subAutoSync')}: {t('subSyncOff')}</option>
+                    <option value={6}>{t('subAutoSync')}: {t('subSyncEvery6h')}</option>
+                    <option value={12}>{t('subAutoSync')}: {t('subSyncEvery12h')}</option>
+                    <option value={24}>{t('subAutoSync')}: {t('subSyncEvery24h')}</option>
+                    <option value={72}>{t('subAutoSync')}: {t('subSyncEvery72h')}</option>
+                  </select>
                   <RippleButton
                     variant="tonal"
                     size="sm"
-                    onClick={() => api.syncSubscription(s.id, false).then(refreshAll).catch((e) => notify(String(e), true))}
+                    onClick={() => handleSyncSub(s.id, false)}
                   >
                     {t('syncSub')}
                   </RippleButton>
                   <RippleButton
                     variant="outlined"
                     size="sm"
-                    onClick={() => api.syncSubscription(s.id, true).then(refreshAll).catch((e) => notify(String(e), true))}
+                    onClick={() => handleSyncSub(s.id, true)}
                   >
                     {t('syncViaProxy')}
                   </RippleButton>
@@ -460,6 +493,16 @@ export function NodesView(): JSX.Element {
             <div className="field">
               <label>{t('subUrl')}</label>
               <input className="m3-input" type="url" value={subUrl} onInput={(e) => setSubUrl((e.target as HTMLInputElement).value)} required />
+            </div>
+            <div className="field">
+              <label>{t('subAutoSync')}</label>
+              <select className="m3-select" value={subHours} onChange={(e) => setSubHours(Number((e.target as HTMLSelectElement).value))}>
+                <option value={0}>{t('subSyncOff')}</option>
+                <option value={6}>{t('subSyncEvery6h')}</option>
+                <option value={12}>{t('subSyncEvery12h')}</option>
+                <option value={24}>{t('subSyncEvery24h')}</option>
+                <option value={72}>{t('subSyncEvery72h')}</option>
+              </select>
             </div>
             <RippleButton type="submit" disabled={busy} variant="filled">
               {t('addSub')}
