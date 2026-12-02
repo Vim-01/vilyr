@@ -436,7 +436,7 @@ impl DnsIpCache {
     /// Records inserted IPs after `nft add element` succeeded.
     async fn mark_inserted(&self, ips: &[IpAddr], ttl_secs: u32) {
         let now = Instant::now();
-        let half_ttl = Duration::from_secs(u64::from((ttl_secs / 2).max(15)));
+        let half_ttl = Duration::from_secs(u64::from((ttl_secs / 2).clamp(60, 600)));
         let mut entries = self.entries.lock().await;
         if entries.len() >= MAX_CACHE_ENTRIES {
             entries.retain(|_, exp| *exp > now);
@@ -870,6 +870,24 @@ pub async fn start_dns_forwarder(
     })
 }
 
+fn is_doh_canary_domain(qname: &str) -> bool {
+    let Ok(norm) = normalize_domain(qname) else {
+        return false;
+    };
+    [
+        "use-application-dns.net",
+        "mask.icloud.com",
+        "mask-h2.icloud.com",
+    ]
+    .iter()
+    .any(|&canary| {
+        norm == canary
+            || (norm.len() > canary.len()
+                && norm.ends_with(canary)
+                && norm.as_bytes()[norm.len() - canary.len() - 1] == b'.')
+    })
+}
+
 async fn handle_dns_packet(
     req: &[u8],
     routing: &Arc<RwLock<Arc<RoutingState>>>,
@@ -882,7 +900,7 @@ async fn handle_dns_packet(
     let (domain_action, matched_rule) = routing_snap.classify_domain(&question.qname);
     let explicit_domain_rule = matched_rule.is_some();
 
-    if domain_action == RuleAction::Block {
+    if domain_action == RuleAction::Block || is_doh_canary_domain(&question.qname) {
         if let Some(nx) = build_nxdomain_reply(req) {
             return Ok(nx);
         }
@@ -1091,7 +1109,7 @@ mod tests {
         let scripts_after_first = nft_dry.recorded_scripts().await;
         assert_eq!(scripts_after_first.len(), 1);
         assert!(scripts_after_first[0]
-            .contains("add element inet vilyr proxy_v4 { 198.51.100.77 timeout 120s }"));
+            .contains("add element inet vilyr proxy_v4 { 198.51.100.77 timeout 1800s }"));
 
         // Query 2: cached IP -> zero redundant nft updates
         client.send_to(&query, fwd.udp_addr).await.expect("send2");
@@ -1180,5 +1198,30 @@ mod tests {
             }
         }
         fwd.shutdown();
+    }
+
+    #[tokio::test]
+    async fn returns_nxdomain_for_doh_and_icloud_canary_domains() {
+        let mut cfg = AppConfig::default();
+        cfg.tuning.upstream_dns = "127.0.0.1:9".into();
+        cfg.tuning.upstream_dns_fallback = String::new();
+        let routing = Arc::new(RwLock::new(Arc::new(
+            RoutingState::from_config(&cfg, "", "").expect("state"),
+        )));
+        let nft: Arc<dyn NftDriver> = Arc::new(DryRunNftDriver::new());
+        let cache = Arc::new(DnsIpCache::new());
+
+        for domain in [
+            "use-application-dns.net",
+            "mask.icloud.com",
+            "mask-h2.icloud.com",
+        ] {
+            let query = build_query(0x4242, domain, 1);
+            let reply = handle_dns_packet(&query, &routing, &nft, &cache)
+                .await
+                .expect("nxdomain reply");
+            assert!(reply.len() >= 12);
+            assert_eq!(reply[3] & 0x0f, 3, "expected NXDOMAIN for {domain}");
+        }
     }
 }

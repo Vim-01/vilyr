@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.3] - 2026-12-02
+
+### Fixed
+- Return immediate `NXDOMAIN` (`rcode=3`) for browser/OS DoH and Private Relay canary domains (`use-application-dns.net`, `mask.icloud.com`, `mask-h2.icloud.com`) in `vilyr-routing`'s DNS forwarder so browsers do not bypass router DNS-guided `nftables` routing.
+- Clamp dynamically inserted `proxy_v4` / `proxy_v6` nftables element timeouts to `1800s..7200s` (30m–2h) and cache refresh window to `60s..600s` so short CDN DNS TTLs (60–120s) cannot drop active browser connections prematurely.
+
 ## [0.1.2] - 2026-12-02
 
 ### Added

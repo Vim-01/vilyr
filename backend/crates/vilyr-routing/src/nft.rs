@@ -438,7 +438,7 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
 
 /// Renders an incremental `nft add element` command for dynamically resolved DNS answers.
 pub fn render_add_proxy_ips_script(v4: &[IpAddr], v6: &[IpAddr], ttl_secs: u32) -> Option<String> {
-    let clamped_ttl = ttl_secs.clamp(30, 3600);
+    let clamped_ttl = ttl_secs.clamp(1800, 7200);
     let mut cmds = String::new();
 
     let v4_elems: Vec<String> = v4
