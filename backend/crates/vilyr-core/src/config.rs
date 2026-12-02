@@ -522,10 +522,16 @@ pub struct RoutingConfig {
     pub refilter_domain_count: usize,
     #[serde(default)]
     pub refilter_cidr_count: usize,
+    #[serde(default = "default_refilter_auto_sync_hours")]
+    pub refilter_auto_sync_hours: u32,
     #[serde(default)]
     pub custom_rules: Vec<CustomRule>,
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceRule>,
+}
+
+fn default_refilter_auto_sync_hours() -> u32 {
+    24
 }
 
 fn default_refilter_domains_url() -> String {
@@ -546,6 +552,7 @@ impl Default for RoutingConfig {
             refilter_last_sync_ts: None,
             refilter_domain_count: 0,
             refilter_cidr_count: 0,
+            refilter_auto_sync_hours: default_refilter_auto_sync_hours(),
             custom_rules: Vec::new(),
             devices: BTreeMap::new(),
         }

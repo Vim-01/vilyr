@@ -118,6 +118,8 @@ export const api = {
   updatePreset: (preset: RoutingPreset) => request<RoutingConfig>('PUT', '/routing/preset', { preset }),
   syncRefilter: (via_proxy = false) =>
     request<RoutingConfig>('POST', '/routing/refilter/sync', { via_proxy }),
+  updateRefilterSchedule: (auto_sync_hours: number) =>
+    request<RoutingConfig>('PUT', '/routing/refilter/schedule', { auto_sync_hours }),
   addCustomRule: (kind: RuleKind, pattern: string, action: RuleAction, comment?: string) =>
     request<CustomRule>('POST', '/routing/rules', { kind, pattern, action, comment }),
   deleteCustomRule: (id: string) =>

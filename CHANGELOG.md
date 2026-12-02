@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.2] - 2026-12-02
+
+### Added
+- Material 3 inline button and segmented-control loading spinners (`RippleButton` & `SegmentedControl` `loading` states + in-flight request locking) across activation, probing, subscription sync, `re:filter` sync, routing presets, per-device MAC policies, rule CRUD, rollback confirmation, and engine switching.
+- Automatic `re:filter` list refresh scheduler (`refilter_auto_sync_hours`, default `24h`, configurable via `PUT /api/v1/routing/refilter/schedule` and the Routing view).
+
+### Fixed
+- Deduplicated repeated identical toast notifications so multiple clicks never flood the notification stack.
+
 ## [0.1.1] - 2026-12-02
 
 ### Added

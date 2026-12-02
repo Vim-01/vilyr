@@ -34,6 +34,7 @@ export function EngineView(): JSX.Element {
   const [curPass, setCurPass] = useState('');
   const [newPass, setNewPass] = useState('');
   const [busy, setBusy] = useState(false);
+  const [switchingEngine, setSwitchingEngine] = useState<EngineKind | null>(null);
 
   useEffect(() => {
     if (eng?.tuning) {
@@ -42,7 +43,7 @@ export function EngineView(): JSX.Element {
   }, [eng?.tuning]);
 
   const handleSwitchEngine = async (target: EngineKind) => {
-    setBusy(true);
+    setSwitchingEngine(target);
     try {
       const rb = await api.switchEngine(target, false);
       applyRollbackUpdate(rb);
@@ -50,7 +51,7 @@ export function EngineView(): JSX.Element {
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     } finally {
-      setBusy(false);
+      setSwitchingEngine(null);
     }
   };
 
@@ -195,7 +196,8 @@ export function EngineView(): JSX.Element {
                 <RippleButton
                   size="sm"
                   variant={isSelected ? 'tonal' : 'filled'}
-                  disabled={isSelected || rbPending || busy || needsTproxy}
+                  loading={switchingEngine === kind}
+                  disabled={isSelected || rbPending || busy || switchingEngine !== null || needsTproxy}
                   onClick={() => handleSwitchEngine(kind)}
                 >
                   {isSelected ? t('activeCore') : t('switchEngine')}
@@ -327,7 +329,7 @@ export function EngineView(): JSX.Element {
                 />
               </div>
             </div>
-            <RippleButton type="submit" disabled={busy} variant="filled" size="sm">
+            <RippleButton type="submit" loading={busy} variant="filled" size="sm">
               {t('applyTuning')}
             </RippleButton>
           </form>

@@ -17,20 +17,27 @@ export function RoutingView(): JSX.Element {
   const [traceInput, setTraceInput] = useState('youtube.com');
   const [traceMac, setTraceMac] = useState('');
   const [traceRes, setTraceRes] = useState<RouteTraceResult | null>(null);
-  const [syncing, setSyncing] = useState(false);
+  const [syncMode, setSyncMode] = useState<'direct' | 'proxy' | null>(null);
+  const [busyPreset, setBusyPreset] = useState<RoutingPreset | null>(null);
+  const [busyDevice, setBusyDevice] = useState<Record<string, DeviceMode | undefined>>({});
+  const [addingRule, setAddingRule] = useState(false);
+  const [deletingRuleId, setDeletingRuleId] = useState<string | null>(null);
 
   const changePreset = async (preset: RoutingPreset) => {
+    setBusyPreset(preset);
     try {
       await api.updatePreset(preset);
       await refreshAll();
       notify(`Preset -> ${preset}`);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyPreset(null);
     }
   };
 
   const handleSyncRefilter = async (viaProxy: boolean) => {
-    setSyncing(true);
+    setSyncMode(viaProxy ? 'proxy' : 'direct');
     try {
       await api.syncRefilter(viaProxy);
       await refreshAll();
@@ -38,19 +45,34 @@ export function RoutingView(): JSX.Element {
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     } finally {
-      setSyncing(false);
+      setSyncMode(null);
     }
   };
 
   const handleAddRule = async (e: Event) => {
     e.preventDefault();
     if (!rulePattern.trim()) return;
+    setAddingRule(true);
     try {
       await api.addCustomRule(ruleKind, rulePattern.trim(), ruleAction);
       setRulePattern('');
       await refreshAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setAddingRule(false);
+    }
+  };
+
+  const handleDeleteRule = async (id: string) => {
+    setDeletingRuleId(id);
+    try {
+      await api.deleteCustomRule(id);
+      await refreshAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setDeletingRuleId(null);
     }
   };
 
@@ -65,11 +87,19 @@ export function RoutingView(): JSX.Element {
   };
 
   const setDevicePolicy = async (mac: string, mode: DeviceMode, name?: string, ip?: string) => {
+    const key = mac.toLowerCase();
+    setBusyDevice((prev) => ({ ...prev, [key]: mode }));
     try {
       await api.updateDevice(mac, mode, name, ip);
       await refreshAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyDevice((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
     }
   };
 
@@ -82,6 +112,7 @@ export function RoutingView(): JSX.Element {
         </div>
         <SegmentedControl<RoutingPreset>
           value={routing?.preset ?? 'selective_refilter'}
+          loadingValue={busyPreset}
           options={[
             { value: 'selective_refilter', label: t('presetRefilter') },
             { value: 'bypass_ru', label: t('presetBypassRu') },
@@ -106,11 +137,41 @@ export function RoutingView(): JSX.Element {
           </div>
         </div>
         <div className="chip-row">
-          <RippleButton variant="filled" size="sm" disabled={syncing} onClick={() => handleSyncRefilter(false)}>
-            <IconRefresh size={15} /> {t('syncRefilter')}
+          <select
+            className="m3-select"
+            aria-label={t('subAutoSync')}
+            style={{ width: 'auto', padding: '5px 10px', fontSize: '0.8rem' }}
+            value={routing?.refilter_auto_sync_hours ?? 24}
+            onChange={(e) =>
+              api
+                .updateRefilterSchedule(Number((e.target as HTMLSelectElement).value))
+                .then(refreshAll)
+                .catch((err) => notify(String(err), true))
+            }
+          >
+            <option value={0}>{t('subAutoSync')}: {t('subSyncOff')}</option>
+            <option value={12}>{t('subAutoSync')}: {t('subSyncEvery12h')}</option>
+            <option value={24}>{t('subAutoSync')}: {t('subSyncEvery24h')}</option>
+            <option value={72}>{t('subAutoSync')}: {t('subSyncEvery72h')}</option>
+            <option value={168}>{t('subAutoSync')}: {t('subSyncEvery168h')}</option>
+          </select>
+          <RippleButton
+            variant="filled"
+            size="sm"
+            loading={syncMode === 'direct'}
+            disabled={syncMode !== null}
+            onClick={() => handleSyncRefilter(false)}
+          >
+            <IconRefresh size={15} /> {syncMode === 'direct' ? t('syncing') : t('syncRefilter')}
           </RippleButton>
-          <RippleButton variant="tonal" size="sm" disabled={syncing} onClick={() => handleSyncRefilter(true)}>
-            {t('syncViaProxy')}
+          <RippleButton
+            variant="tonal"
+            size="sm"
+            loading={syncMode === 'proxy'}
+            disabled={syncMode !== null}
+            onClick={() => handleSyncRefilter(true)}
+          >
+            {syncMode === 'proxy' ? t('syncing') : t('syncViaProxy')}
           </RippleButton>
         </div>
       </section>
@@ -179,7 +240,7 @@ export function RoutingView(): JSX.Element {
             <option value="direct">Direct</option>
             <option value="block">Block</option>
           </select>
-          <RippleButton type="submit" variant="filled" size="sm">
+          <RippleButton type="submit" variant="filled" size="sm" loading={addingRule}>
             {t('addRule')}
           </RippleButton>
         </form>
@@ -209,7 +270,9 @@ export function RoutingView(): JSX.Element {
                       <RippleButton
                         variant="danger"
                         size="sm"
-                        onClick={() => api.deleteCustomRule(r.id).then(refreshAll).catch((e) => notify(String(e), true))}
+                        loading={deletingRuleId === r.id}
+                        disabled={deletingRuleId !== null}
+                        onClick={() => handleDeleteRule(r.id)}
                       >
                         <IconTrash size={14} />
                       </RippleButton>
@@ -259,6 +322,7 @@ export function RoutingView(): JSX.Element {
                       </div>
                       <SegmentedControl<DeviceMode>
                         value={mode}
+                        loadingValue={busyDevice[dev.mac.toLowerCase()] ?? null}
                         options={[
                           { value: 'default', label: t('deviceDefault') },
                           { value: 'proxy_all', label: t('deviceProxy') },

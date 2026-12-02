@@ -29,6 +29,9 @@ export function NodesView(): JSX.Element {
   const [rawLinks, setRawLinks] = useState('');
   const [preview, setPreview] = useState<ParseOutcome | null>(null);
   const [busy, setBusy] = useState(false);
+  const [activatingId, setActivatingId] = useState<string | null>(null);
+  const [probingTarget, setProbingTarget] = useState<string | null>(null);
+  const [syncingSubKey, setSyncingSubKey] = useState<string | null>(null);
 
   const [subName, setSubName] = useState('');
   const [subUrl, setSubUrl] = useState('');
@@ -191,16 +194,20 @@ export function NodesView(): JSX.Element {
   };
 
   const handleActivate = async (id: string) => {
+    setActivatingId(id);
     try {
       const rb = await api.activateNode(id, false);
       applyRollbackUpdate(rb);
       await refreshAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setActivatingId(null);
     }
   };
 
   const handleProbe = async (id?: string) => {
+    setProbingTarget(id ?? '__all__');
     try {
       if (id) {
         await api.probeNode(id);
@@ -210,10 +217,13 @@ export function NodesView(): JSX.Element {
       await refreshAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setProbingTarget(null);
     }
   };
 
   const handleSyncSub = async (id: string, viaProxy: boolean) => {
+    setSyncingSubKey(`${id}:${viaProxy ? 'proxy' : 'direct'}`);
     try {
       const res = await api.syncSubscription(id, viaProxy);
       await refreshAll();
@@ -224,6 +234,8 @@ export function NodesView(): JSX.Element {
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setSyncingSubKey(null);
     }
   };
 
@@ -248,8 +260,14 @@ export function NodesView(): JSX.Element {
     <div className="stack-sm">
       <div className="row-between">
         <div className="chip-row">
-          <RippleButton variant="tonal" size="sm" onClick={() => handleProbe()}>
-            <IconRefresh size={15} /> {t('probeAll')}
+          <RippleButton
+            variant="tonal"
+            size="sm"
+            loading={probingTarget === '__all__'}
+            disabled={probingTarget !== null || nodes.length === 0}
+            onClick={() => handleProbe()}
+          >
+            <IconRefresh size={15} /> {probingTarget === '__all__' ? t('probing') : t('probeAll')}
           </RippleButton>
           <span className="chip">{nodes.length} nodes</span>
         </div>
@@ -302,16 +320,20 @@ export function NodesView(): JSX.Element {
                   <RippleButton
                     variant="tonal"
                     size="sm"
+                    loading={syncingSubKey === `${s.id}:direct`}
+                    disabled={syncingSubKey !== null}
                     onClick={() => handleSyncSub(s.id, false)}
                   >
-                    {t('syncSub')}
+                    {syncingSubKey === `${s.id}:direct` ? t('syncing') : t('syncSub')}
                   </RippleButton>
                   <RippleButton
                     variant="outlined"
                     size="sm"
+                    loading={syncingSubKey === `${s.id}:proxy`}
+                    disabled={syncingSubKey !== null}
                     onClick={() => handleSyncSub(s.id, true)}
                   >
-                    {t('syncViaProxy')}
+                    {syncingSubKey === `${s.id}:proxy` ? t('syncing') : t('syncViaProxy')}
                   </RippleButton>
                   <RippleButton
                     variant="danger"
@@ -386,13 +408,20 @@ export function NodesView(): JSX.Element {
                 <RippleButton
                   variant={isActive ? 'tonal' : 'filled'}
                   size="sm"
-                  disabled={rbPending}
+                  loading={activatingId === node.id}
+                  disabled={rbPending || activatingId !== null}
                   onClick={() => handleActivate(node.id)}
                 >
-                  <IconPlay size={14} /> {t('activate')}
+                  <IconPlay size={14} /> {activatingId === node.id ? t('activating') : t('activate')}
                 </RippleButton>
-                <RippleButton variant="outlined" size="sm" onClick={() => handleProbe(node.id)}>
-                  {t('probe')}
+                <RippleButton
+                  variant="outlined"
+                  size="sm"
+                  loading={probingTarget === node.id}
+                  disabled={probingTarget !== null}
+                  onClick={() => handleProbe(node.id)}
+                >
+                  {probingTarget === node.id ? t('probing') : t('probe')}
                 </RippleButton>
                 <RippleButton variant="text" size="sm" onClick={() => openEditModal(node)}>
                   <IconEdit size={14} /> {t('edit')}

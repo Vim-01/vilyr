@@ -53,6 +53,9 @@ let stopSse: (() => void) | null = null;
 let countdownTimer: number | null = null;
 
 export function notify(message: string, isError = false): void {
+  if (toasts.value.some((t) => t.message === message && t.isError === isError)) {
+    return;
+  }
   const id = toastSeq++;
   toasts.value = [...toasts.value.slice(-3), { id, message, isError }];
   window.setTimeout(() => {

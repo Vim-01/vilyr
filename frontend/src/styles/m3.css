@@ -431,6 +431,27 @@ textarea {
   cursor: not-allowed;
 }
 
+.m3-btn.is-loading {
+  opacity: 0.85;
+  cursor: progress;
+}
+
+.m3-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in oklch, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  animation: m3-spin 700ms linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes m3-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .m3-btn-filled {
   background: var(--md-primary);
   color: var(--md-on-primary);
@@ -536,6 +557,10 @@ textarea {
 }
 
 .seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   border: 0;
   background: transparent;
   padding: 7px 14px;
@@ -545,6 +570,16 @@ textarea {
   color: var(--md-on-surface-variant);
   border-right: 1px solid var(--md-outline-variant);
   transition: background-color 180ms var(--md-ease), color 180ms var(--md-ease);
+}
+
+.seg-btn:disabled {
+  opacity: 0.65;
+  cursor: progress;
+}
+
+.seg-btn.is-loading {
+  opacity: 0.92;
+  color: var(--md-primary);
 }
 
 .seg-btn:last-child {

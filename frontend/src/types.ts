@@ -143,6 +143,7 @@ export interface RoutingConfig {
   refilter_last_sync_ts?: number;
   refilter_domain_count: number;
   refilter_cidr_count: number;
+  refilter_auto_sync_hours?: number;
   custom_rules: CustomRule[];
   devices: Record<string, DeviceRule>;
 }

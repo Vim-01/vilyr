@@ -1,5 +1,5 @@
 import type { ComponentChildren, JSX } from 'preact';
-import { useEffect } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
 import { t } from '../i18n';
 import { applyRollbackUpdate, notify, refreshAll, rollbackBanner, toasts } from '../store';
@@ -12,6 +12,7 @@ interface RippleButtonProps {
   variant?: ButtonVariant;
   size?: 'md' | 'sm';
   disabled?: boolean;
+  loading?: boolean;
   type?: 'button' | 'submit';
   className?: string;
   onClick?: (e: MouseEvent) => void;
@@ -23,13 +24,15 @@ export function RippleButton({
   variant = 'filled',
   size = 'md',
   disabled = false,
+  loading = false,
   type = 'button',
   className = '',
   onClick,
   title,
 }: RippleButtonProps): JSX.Element {
+  const isBlocked = disabled || loading;
   const handleClick = (e: MouseEvent) => {
-    if (disabled) return;
+    if (isBlocked) return;
     const btn = e.currentTarget as HTMLButtonElement;
     const rect = btn.getBoundingClientRect();
     const d = Math.max(rect.width, rect.height);
@@ -47,11 +50,13 @@ export function RippleButton({
   return (
     <button
       type={type}
-      disabled={disabled}
+      disabled={isBlocked}
+      aria-busy={loading || undefined}
       title={title}
-      className={`m3-btn m3-btn-${variant} ${size === 'sm' ? 'm3-btn-sm' : ''} ${className}`}
+      className={`m3-btn m3-btn-${variant} ${size === 'sm' ? 'm3-btn-sm' : ''} ${loading ? 'is-loading' : ''} ${className}`}
       onClick={handleClick}
     >
+      {loading && <span className="m3-spinner" aria-hidden="true" />}
       {children}
     </button>
   );
@@ -83,24 +88,39 @@ export function M3Switch({ checked, disabled, label, onChange }: M3SwitchProps):
 export function SegmentedControl<T extends string>({
   options,
   value,
+  loadingValue = null,
+  disabled = false,
   onChange,
 }: {
   options: { value: T; label: string }[];
   value: T;
+  loadingValue?: T | null;
+  disabled?: boolean;
   onChange: (val: T) => void;
 }): JSX.Element {
+  const locked = disabled || loadingValue != null;
   return (
     <div className="segmented" role="group">
-      {options.map((opt) => (
-        <button
-          key={opt.value}
-          type="button"
-          className={`seg-btn ${opt.value === value ? 'active' : ''}`}
-          onClick={() => onChange(opt.value)}
-        >
-          {opt.label}
-        </button>
-      ))}
+      {options.map((opt) => {
+        const isLoading = loadingValue === opt.value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            disabled={locked}
+            aria-busy={isLoading || undefined}
+            className={`seg-btn ${opt.value === value ? 'active' : ''} ${isLoading ? 'is-loading' : ''}`}
+            onClick={() => {
+              if (!locked && opt.value !== value) {
+                onChange(opt.value);
+              }
+            }}
+          >
+            {isLoading && <span className="m3-spinner" aria-hidden="true" />}
+            {opt.label}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -170,6 +190,7 @@ export function CoreStatusChip({
 
 export function RollbackBanner(): JSX.Element | null {
   const rb = rollbackBanner.value;
+  const [busyAction, setBusyAction] = useState<'confirm' | 'revert' | null>(null);
   if (!rb.pending) return null;
 
   const pct = Math.max(0, Math.min(100, (rb.remaining_secs / 30) * 100));
@@ -177,22 +198,28 @@ export function RollbackBanner(): JSX.Element | null {
   const offset = dash - (dash * pct) / 100;
 
   const confirmNow = async () => {
+    setBusyAction('confirm');
     try {
       const next = await api.confirmActivation();
       applyRollbackUpdate(next);
       await refreshAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(null);
     }
   };
 
   const revertNow = async () => {
+    setBusyAction('revert');
     try {
       await api.revertActivation();
       applyRollbackUpdate({ pending: false, remaining_secs: 0 });
       await refreshAll();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -225,10 +252,22 @@ export function RollbackBanner(): JSX.Element | null {
         </div>
       </div>
       <div className="chip-row">
-        <RippleButton variant="outlined" size="sm" onClick={revertNow}>
+        <RippleButton
+          variant="outlined"
+          size="sm"
+          loading={busyAction === 'revert'}
+          disabled={busyAction !== null}
+          onClick={revertNow}
+        >
           {t('rollbackRevert')}
         </RippleButton>
-        <RippleButton variant="filled" size="sm" onClick={confirmNow}>
+        <RippleButton
+          variant="filled"
+          size="sm"
+          loading={busyAction === 'confirm'}
+          disabled={busyAction !== null}
+          onClick={confirmNow}
+        >
           {t('rollbackConfirm')}
         </RippleButton>
       </div>

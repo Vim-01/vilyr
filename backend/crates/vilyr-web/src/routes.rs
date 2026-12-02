@@ -85,6 +85,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/routing", get(get_routing))
         .route("/routing/preset", put(update_preset))
         .route("/routing/refilter/sync", post(sync_refilter))
+        .route("/routing/refilter/schedule", put(update_refilter_schedule))
         .route("/routing/rules", post(add_custom_rule))
         .route("/routing/rules/{id}", delete(delete_custom_rule))
         .route("/routing/devices/{mac}", put(update_device_rule))
@@ -908,14 +909,18 @@ struct SyncRefilterReq {
     via_proxy: bool,
 }
 
-async fn sync_refilter(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    req: Option<Json<SyncRefilterReq>>,
-) -> Result<Json<RoutingConfig>, WebError> {
-    let _sess = require_auth(&state, &headers, true).await?;
+#[derive(Deserialize)]
+struct RefilterScheduleReq {
+    auto_sync_hours: u32,
+}
+
+/// Fetches, parses, persists, and applies re:filter domain + CIDR lists.
+pub async fn perform_refilter_sync(
+    state: &AppState,
+    via_proxy: bool,
+) -> Result<RoutingConfig, WebError> {
     let cfg_snap = state.config.read().await.clone();
-    let socks_proxy = if req.is_some_and(|r| r.via_proxy) {
+    let socks_proxy = if via_proxy {
         Some(format!("127.0.0.1:{}", cfg_snap.tuning.socks_port))
     } else {
         None
@@ -948,6 +953,36 @@ async fn sync_refilter(
     cfg.routing.refilter_domain_count = trie.len();
     cfg.routing.refilter_cidr_count = cidrs.raw_count();
     cfg.routing.refilter_last_sync_ts = Some(now_unix_secs());
+    let out = cfg.routing.clone();
+    state.commit_config_and_routing(cfg).await?;
+    Ok(out)
+}
+
+async fn sync_refilter(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: Option<Json<SyncRefilterReq>>,
+) -> Result<Json<RoutingConfig>, WebError> {
+    let _sess = require_auth(&state, &headers, true).await?;
+    let via_proxy = req.is_some_and(|r| r.via_proxy);
+    let out = perform_refilter_sync(&state, via_proxy).await?;
+    Ok(Json(out))
+}
+
+async fn update_refilter_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RefilterScheduleReq>,
+) -> Result<Json<RoutingConfig>, WebError> {
+    let _sess = require_auth(&state, &headers, true).await?;
+    if req.auto_sync_hours > 168 {
+        return Err(WebError::BadRequest(
+            "auto_sync_hours must be 0..=168".into(),
+        ));
+    }
+    let _lock = state.mutation_lock.lock().await;
+    let mut cfg = state.config.read().await.clone();
+    cfg.routing.refilter_auto_sync_hours = req.auto_sync_hours;
     let out = cfg.routing.clone();
     state.commit_config_and_routing(cfg).await?;
     Ok(Json(out))

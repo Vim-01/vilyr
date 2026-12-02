@@ -26,6 +26,7 @@ export function OverviewView(): JSX.Element {
   const [traceResult, setTraceResult] = useState<RouteTraceResult | null>(null);
   const [busyBypass, setBusyBypass] = useState(false);
   const [busySync, setBusySync] = useState(false);
+  const [restarting, setRestarting] = useState(false);
 
   const toggleBypass = async (enabled: boolean) => {
     setBusyBypass(true);
@@ -41,12 +42,15 @@ export function OverviewView(): JSX.Element {
   };
 
   const handleRestart = async () => {
+    setRestarting(true);
     try {
       await api.restartCore();
       await refreshAll();
       notify('Core restarted');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setRestarting(false);
     }
   };
 
@@ -146,7 +150,7 @@ export function OverviewView(): JSX.Element {
             <span className="chip chip-error">
               <IconWarning size={15} /> {st?.supervisor.last_error ?? 'Core stopped'}
             </span>
-            <RippleButton size="sm" variant="filled" onClick={handleRestart}>
+            <RippleButton size="sm" variant="filled" loading={restarting} onClick={handleRestart}>
               <IconPlay size={15} /> {t('restartCore')}
             </RippleButton>
           </div>
@@ -169,8 +173,8 @@ export function OverviewView(): JSX.Element {
             <RippleButton variant="filled" onClick={() => (activeTab.value = 'nodes')}>
               <IconPlus size={16} /> {t('goToNodes')}
             </RippleButton>
-            <RippleButton variant="tonal" disabled={busySync} onClick={handleSyncRefilter}>
-              <IconRefresh size={16} /> {t('syncRefilter')}
+            <RippleButton variant="tonal" loading={busySync} onClick={handleSyncRefilter}>
+              <IconRefresh size={16} /> {busySync ? t('syncing') : t('syncRefilter')}
             </RippleButton>
           </div>
         </section>
@@ -189,8 +193,8 @@ export function OverviewView(): JSX.Element {
               <div style={{ fontWeight: 700, marginBottom: '4px' }}>{t('refilterEmptyTitle')}</div>
               <div className="muted" style={{ fontSize: '0.84rem' }}>{t('refilterEmptyHint')}</div>
             </div>
-            <RippleButton variant="filled" disabled={busySync} onClick={handleSyncRefilter}>
-              <IconRefresh size={16} /> {t('downloadRefilter')}
+            <RippleButton variant="filled" loading={busySync} onClick={handleSyncRefilter}>
+              <IconRefresh size={16} /> {busySync ? t('syncing') : t('downloadRefilter')}
             </RippleButton>
           </div>
         </section>

@@ -10,15 +10,15 @@ use tracing::{error, info, warn};
 use vilyr_core::config::atomic_write_0600;
 use vilyr_core::{
     engine_binary_path, mask_url_secrets, parse_node_uri, redact_log_line, render_core_config,
-    AppConfig, ConfigStore, CoreStatus, TproxyMode,
+    AppConfig, ConfigStore, CoreStatus, RoutingPreset, TproxyMode,
 };
 use vilyr_routing::{
     build_nft_params, render_vilyr_ruleset, start_dns_forwarder, DryRunNftDriver,
     KernelCapabilities, NftDriver, RoutingState, SysctlManager, SystemNftDriver,
 };
 use vilyr_web::{
-    build_router, collect_telemetry, discover_lan_devices, perform_subscription_sync, AppState,
-    SseMessage,
+    build_router, collect_telemetry, discover_lan_devices, perform_refilter_sync,
+    perform_subscription_sync, AppState, SseMessage,
 };
 
 const DEFAULT_STATE_DIR: &str = "/etc/vilyr";
@@ -259,33 +259,61 @@ async fn run_daemon(opts: clap_free_args::DaemonOpts) -> Result<(), Box<dyn std:
                     if !due {
                         continue;
                     }
-                    match perform_subscription_sync(&state_sub, &sub.id, false).await {
-                        Ok((count, errs)) => {
+                    if let Err(err) = match (
+                        perform_subscription_sync(&state_sub, &sub.id, false).await,
+                        state_sub.supervisor.snapshot().await.status == CoreStatus::Running,
+                    ) {
+                        (Ok((count, errs)), _) => {
                             info!(
                                 "auto-synced subscription '{}': {count} nodes (warnings={})",
                                 sub.name,
                                 errs.len()
                             );
+                            Ok(())
                         }
-                        Err(err) => {
+                        (Err(_), true) => perform_subscription_sync(&state_sub, &sub.id, true)
+                            .await
+                            .map(|(count, errs)| {
+                                info!(
+                                    "auto-synced subscription '{}' via active proxy: {count} nodes (warnings={})",
+                                    sub.name,
+                                    errs.len()
+                                );
+                            }),
+                        (Err(e), false) => Err(e),
+                    } {
+                        warn!("auto-sync failed for subscription '{}': {err}", sub.name);
+                    }
+                }
+
+                // Auto-refresh re:filter lists when previously synced and interval elapsed
+                let routing = {
+                    let cfg = state_sub.config.read().await;
+                    cfg.routing.clone()
+                };
+                if routing.preset == RoutingPreset::SelectiveRefilter
+                    && routing.refilter_auto_sync_hours > 0
+                {
+                    if let Some(last_ts) = routing.refilter_last_sync_ts {
+                        let interval_secs =
+                            u64::from(routing.refilter_auto_sync_hours).saturating_mul(3600);
+                        if now.saturating_sub(last_ts) >= interval_secs {
                             let core_running =
                                 state_sub.supervisor.snapshot().await.status == CoreStatus::Running;
-                            if core_running {
-                                match perform_subscription_sync(&state_sub, &sub.id, true).await {
-                                    Ok((count, errs)) => {
-                                        info!(
-                                            "auto-synced subscription '{}' via active proxy: {count} nodes (warnings={})",
-                                            sub.name,
-                                            errs.len()
-                                        );
-                                    }
-                                    Err(err2) => warn!(
-                                        "auto-sync failed for subscription '{}': {err2}",
-                                        sub.name
-                                    ),
-                                }
-                            } else {
-                                warn!("auto-sync failed for subscription '{}': {err}", sub.name);
+                            let res = match (
+                                perform_refilter_sync(&state_sub, false).await,
+                                core_running,
+                            ) {
+                                (Ok(r), _) => Ok(r),
+                                (Err(_), true) => perform_refilter_sync(&state_sub, true).await,
+                                (Err(e), false) => Err(e),
+                            };
+                            match res {
+                                Ok(r) => info!(
+                                    "auto-synced re:filter lists: {} domains, {} CIDRs",
+                                    r.refilter_domain_count, r.refilter_cidr_count
+                                ),
+                                Err(err) => warn!("auto-sync failed for re:filter lists: {err}"),
                             }
                         }
                     }
