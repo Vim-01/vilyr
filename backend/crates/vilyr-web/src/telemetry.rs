@@ -495,30 +495,36 @@ pub fn collect_telemetry(core_pid: Option<u32>, state_dir: &Path) -> SystemTelem
     }
 }
 
-/// Discovers active/known LAN devices from `/tmp/dhcp.leases` and `/proc/net/arp`.
+/// Discovers active/known LAN devices from DHCP lease files (OpenWrt & Entware) and `/proc/net/arp`.
 pub fn discover_lan_devices() -> Vec<LanDevice> {
     let mut by_mac: HashMap<String, LanDevice> = HashMap::new();
 
-    if let Ok(leases) = fs::read_to_string("/tmp/dhcp.leases") {
-        for line in leases.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                let mac = parts[1].to_ascii_lowercase();
-                let ip = parts[2].to_string();
-                let host = if parts[3] == "*" {
-                    None
-                } else {
-                    Some(parts[3].to_string())
-                };
-                by_mac.insert(
-                    mac.clone(),
-                    LanDevice {
-                        mac,
-                        ip,
-                        hostname: host,
-                        online: false,
-                    },
-                );
+    for lease_path in [
+        "/tmp/dhcp.leases",
+        "/opt/var/lib/misc/dnsmasq.leases",
+        "/var/lib/misc/dnsmasq.leases",
+    ] {
+        if let Ok(leases) = fs::read_to_string(lease_path) {
+            for line in leases.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4 {
+                    let mac = parts[1].to_ascii_lowercase();
+                    let ip = parts[2].to_string();
+                    let host = if parts[3] == "*" {
+                        None
+                    } else {
+                        Some(parts[3].to_string())
+                    };
+                    by_mac.insert(
+                        mac.clone(),
+                        LanDevice {
+                            mac,
+                            ip,
+                            hostname: host,
+                            online: false,
+                        },
+                    );
+                }
             }
         }
     }

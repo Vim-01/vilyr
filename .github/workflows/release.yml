@@ -3,64 +3,122 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  build-ui:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: pnpm/action-setup@v4
         with:
-          version: 12
+          version: 10
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22"
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
 
-      - name: Build embedded Material You frontend
+      - name: Build embedded Web UI
         working-directory: frontend
         run: |
           pnpm install --frozen-lockfile
           pnpm exec tsc --noEmit
           pnpm run build
 
-      - name: Refresh rust-embed input timestamp
-        run: touch backend/crates/vilyr-web/src/routes.rs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 1
+
+  build-binaries:
+    needs: build-ui
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            asset: vilyrd-linux-x86_64-musl
+            use_cross: false
+          - target: aarch64-unknown-linux-musl
+            asset: vilyrd-linux-aarch64-musl
+            use_cross: true
+          - target: armv7-unknown-linux-musleabihf
+            asset: vilyrd-linux-armv7-musleabihf
+            use_cross: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: backend/ui-dist
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build x86_64 Linux binary
-        working-directory: backend
-        run: cargo build --release --locked --features embed-ui -p vilyrd
-
-      - name: Cross-compile aarch64-musl binary
+      - name: Install native musl toolchain (x86_64)
+        if: matrix.use_cross == false
         run: |
-          mkdir -p "$PWD/.musl-target"
-          docker run --rm \
-            -e RUSTUP_TOOLCHAIN=stable \
-            -v "$PWD:/work" \
-            -v "$PWD/.musl-target:/musl_target" \
-            -w /work/backend \
-            messense/rust-musl-cross:aarch64-musl \
-            cargo build --release --locked --target aarch64-unknown-linux-musl --target-dir /musl_target --features embed-ui -p vilyrd
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add ${{ matrix.target }}
 
-      - name: Stage release artifacts and checksums
+      - name: Install cross
+        if: matrix.use_cross == true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build static release binary (${{ matrix.target }})
         run: |
-          mkdir -p dist-release
-          cp backend/target/release/vilyrd dist-release/vilyrd-linux-x86_64
-          cp .musl-target/aarch64-unknown-linux-musl/release/vilyrd dist-release/vilyrd-linux-aarch64-musl
-          cp deploy/openwrt/vilyrd.init dist-release/vilyrd.init
-          (cd dist-release && sha256sum vilyrd-linux-aarch64-musl vilyrd-linux-x86_64 vilyrd.init > SHA256SUMS.txt)
+          touch backend/crates/vilyr-web/src/routes.rs
+          if [ "${{ matrix.use_cross }}" = "true" ]; then
+            cross build --manifest-path backend/Cargo.toml --release --locked --target ${{ matrix.target }} -p vilyrd --features vilyr-web/embed-ui
+          else
+            CC_x86_64_unknown_linux_musl=musl-gcc \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+            cargo build --manifest-path backend/Cargo.toml --release --locked --target ${{ matrix.target }} -p vilyrd --features vilyr-web/embed-ui
+          fi
+          mkdir -p release-assets
+          cp "backend/target/${{ matrix.target }}/release/vilyrd" "release-assets/${{ matrix.asset }}"
+          chmod 0755 "release-assets/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.asset }}
+          path: release-assets/${{ matrix.asset }}
+          retention-days: 1
+
+  publish:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Stage deploy helpers and checksums
+        run: |
+          cp deploy/openwrt/install.sh release-assets/vilyr-openwrt-install.sh
+          cp deploy/openwrt/vilyrd.init release-assets/vilyrd.init
+          cp deploy/keenetic/install.sh release-assets/vilyr-keenetic-install.sh
+          cp deploy/keenetic/S99vilyrd release-assets/S99vilyrd
+          cp deploy/keenetic/100-vilyr.sh release-assets/100-vilyr.sh
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          files: release-assets/*
           generate_release_notes: true
-          files: dist-release/*

@@ -105,7 +105,7 @@ pub fn render_core_config(
     }
     if config.tuning.engine == EngineKind::XrayRust && effective_tproxy == TproxyMode::Redirect {
         return Err(CoreError::Engine(
-            "xray-rust only supports Linux TPROXY mode (not Redirect); install kmod-nft-tproxy + kmod-nft-socket or use Xray-core".into(),
+            "xray-rust only supports Linux TPROXY mode (not Redirect); ensure kernel TPROXY + socket modules are installed or use Xray-core".into(),
         ));
     }
 
@@ -118,6 +118,7 @@ pub fn render_core_config(
 
     Ok(json!({
         "log": {
+            "access": "none",
             "loglevel": "warning"
         },
         "policy": {
@@ -1051,6 +1052,8 @@ mod tests {
         };
 
         let val = render_core_config(&cfg, &node, TproxyMode::Redirect).expect("render");
+        assert_eq!(val["log"]["access"], "none");
+        assert_eq!(val["log"]["loglevel"], "warning");
         assert_eq!(val["inbounds"][0]["listen"], "::");
         assert_eq!(val["policy"]["levels"]["0"]["bufferSize"], 64);
         assert_eq!(

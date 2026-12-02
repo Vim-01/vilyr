@@ -31,7 +31,9 @@ use vilyr_core::{
     RoutingConfig, RoutingPreset, RuleAction, RuleKind, SnapshotMeta, SubscriptionConfig,
     SupervisorSnapshot, TproxyMode,
 };
-use vilyr_routing::{is_valid_mac, KernelCapabilities, RouteTraceResult, SysctlState};
+use vilyr_routing::{
+    is_valid_mac, FirewallBackend, KernelCapabilities, RouteTraceResult, SysctlState,
+};
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -274,19 +276,33 @@ struct StatusResponse {
 
 #[derive(Serialize)]
 struct KernelCapabilitiesView {
+    backend: FirewallBackend,
     has_nft_core: bool,
     has_nft_redir: bool,
     has_nft_tproxy: bool,
     has_nft_socket: bool,
+    has_nft_fib: bool,
+    has_iptables: bool,
+    has_ipset: bool,
+    has_xt_tproxy: bool,
+    has_xt_socket: bool,
+    has_xt_addrtype: bool,
 }
 
-impl From<&KernelCapabilities> for KernelCapabilitiesView {
-    fn from(k: &KernelCapabilities) -> Self {
+impl KernelCapabilitiesView {
+    fn from_state(k: &KernelCapabilities, backend: FirewallBackend) -> Self {
         Self {
+            backend,
             has_nft_core: k.has_nft_core,
             has_nft_redir: k.has_nft_redir,
             has_nft_tproxy: k.has_nft_tproxy,
             has_nft_socket: k.has_nft_socket,
+            has_nft_fib: k.has_nft_fib,
+            has_iptables: k.has_iptables,
+            has_ipset: k.has_ipset,
+            has_xt_tproxy: k.has_xt_tproxy,
+            has_xt_socket: k.has_xt_socket,
+            has_xt_addrtype: k.has_xt_addrtype,
         }
     }
 }
@@ -307,7 +323,7 @@ async fn get_status(
         supervisor: sup,
         rollback,
         effective_tproxy_mode: state.effective_tproxy_mode(&cfg),
-        kernel_caps: KernelCapabilitiesView::from(&state.kernel_caps),
+        kernel_caps: KernelCapabilitiesView::from_state(&state.kernel_caps, state.firewall_backend),
         access: cfg.access,
     }))
 }
@@ -1214,7 +1230,7 @@ async fn get_engine(
         tuning: cfg.tuning.clone(),
         supervisor: sup,
         effective_tproxy_mode: state.effective_tproxy_mode(&cfg),
-        kernel_caps: KernelCapabilitiesView::from(&state.kernel_caps),
+        kernel_caps: KernelCapabilitiesView::from_state(&state.kernel_caps, state.firewall_backend),
         available_binaries: AvailableBinariesView {
             xray_core_exists: std::path::Path::new(&cfg.tuning.xray_bin_path).exists(),
             xray_rust_exists: std::path::Path::new(&cfg.tuning.xray_rust_bin_path).exists(),
@@ -1511,18 +1527,35 @@ async fn run_self_check(
     let cfg = state.config.read().await.clone();
     let mut checks = Vec::new();
 
-    // 1. Kernel nftables check
+    // 1. Kernel firewall check (nftables or iptables+ipset)
     let effective_mode = state.effective_tproxy_mode(&cfg);
-    checks.push(SelfCheckItem {
-        name: "kernel_nftables",
-        ok: state.kernel_caps.has_nft_core,
-        detail: format!(
-            "effective_mode={:?} (redir={}, tproxy={}, socket={})",
-            effective_mode,
-            state.kernel_caps.has_nft_redir,
-            state.kernel_caps.has_nft_tproxy,
-            state.kernel_caps.has_nft_socket
+    let (fw_ok, fw_detail) = match state.firewall_backend {
+        FirewallBackend::Nftables => (
+            state.kernel_caps.has_nft_core,
+            format!(
+                "backend=nftables, mode={effective_mode:?} (redir={}, tproxy={}, socket={}, fib={})",
+                state.kernel_caps.has_nft_redir,
+                state.kernel_caps.has_nft_tproxy,
+                state.kernel_caps.has_nft_socket,
+                state.kernel_caps.has_nft_fib
+            ),
         ),
+        FirewallBackend::Iptables => (
+            state.kernel_caps.has_iptables && state.kernel_caps.has_ipset,
+            format!(
+                "backend=iptables, mode={effective_mode:?} (iptables={}, ipset={}, xt_tproxy={}, xt_socket={}, xt_addrtype={})",
+                state.kernel_caps.has_iptables,
+                state.kernel_caps.has_ipset,
+                state.kernel_caps.has_xt_tproxy,
+                state.kernel_caps.has_xt_socket,
+                state.kernel_caps.has_xt_addrtype
+            ),
+        ),
+    };
+    checks.push(SelfCheckItem {
+        name: "kernel_firewall",
+        ok: fw_ok,
+        detail: fw_detail,
     });
 
     // 1b. Engine vs kernel TPROXY/Redirect compatibility check
@@ -1638,7 +1671,7 @@ async fn get_diagnostic_bundle(
         generated_ts: now_unix_secs(),
         telemetry: tel,
         supervisor: sup,
-        kernel_caps: KernelCapabilitiesView::from(&state.kernel_caps),
+        kernel_caps: KernelCapabilitiesView::from_state(&state.kernel_caps, state.firewall_backend),
         effective_tproxy_mode: state.effective_tproxy_mode(&cfg),
         masked_config: cfg,
         recent_logs,
@@ -1744,7 +1777,7 @@ async fn sse_events(
 
 #[cfg(feature = "embed-ui")]
 #[derive(rust_embed::RustEmbed)]
-#[folder = "../../../frontend/dist"]
+#[folder = "../../ui-dist"]
 struct EmbeddedUiAssets;
 
 async fn serve_ui_fallback(uri: axum::http::Uri, headers: HeaderMap) -> Response {

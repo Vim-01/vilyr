@@ -1,5 +1,6 @@
 use crate::cidr::CidrSet;
 use crate::error::RoutingError;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
@@ -12,6 +13,24 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use vilyr_core::{AppConfig, DeviceMode, RoutingPreset, RuleAction, RuleKind, TproxyMode};
+
+/// Active kernel firewall backend driving packet capture and routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FirewallBackend {
+    Nftables,
+    Iptables,
+}
+
+impl FirewallBackend {
+    /// Stable lowercase identifier exposed in telemetry, CLI flags, and diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nftables => "nftables",
+            Self::Iptables => "iptables",
+        }
+    }
+}
 
 /// Validates a canonical lowercase 6-octet colon-separated MAC address (`aa:bb:cc:dd:ee:ff`).
 pub fn is_valid_mac(mac: &str) -> bool {
@@ -29,27 +48,222 @@ pub fn is_valid_mac(mac: &str) -> bool {
     })
 }
 
-/// Kernel nftables module capability probe result.
+/// Searches standard Unix `$PATH` plus sbin/Entware directories for an executable binary.
+pub fn find_executable(names: &[&str]) -> Option<String> {
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    let entware_first =
+        Path::new("/opt/etc").exists() && !Path::new("/etc/openwrt_release").exists();
+    if entware_first {
+        for p in ["/opt/sbin", "/opt/bin"] {
+            dirs.push(Path::new(p).to_path_buf());
+        }
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&path_os) {
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for fallback in [
+        "/usr/sbin",
+        "/sbin",
+        "/usr/bin",
+        "/bin",
+        "/opt/sbin",
+        "/opt/bin",
+    ] {
+        let p = Path::new(fallback).to_path_buf();
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    for name in names {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn normalize_module_name(raw: &str) -> String {
+    let base = raw.rsplit('/').next().unwrap_or(raw);
+    let stem = base.split(".ko").next().unwrap_or(base);
+    stem.trim().replace('-', "_").to_ascii_lowercase()
+}
+
+fn parse_module_list(content: &str, dep_style: bool) -> HashSet<String> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let token = if dep_style {
+                line.split(':').next()
+            } else {
+                line.split_whitespace().next()
+            }?;
+            let trimmed = token.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                None
+            } else {
+                Some(normalize_module_name(trimmed))
+            }
+        })
+        .collect()
+}
+
+/// Input snapshot used to compute [`KernelCapabilities`] deterministically.
+#[derive(Debug, Default, Clone)]
+pub struct KernelProbeInputs {
+    pub proc_modules: String,
+    pub modules_builtin: String,
+    pub modules_dep: String,
+    pub ip_tables_targets: String,
+    pub ip_tables_matches: String,
+    pub sys_modules: HashSet<String>,
+    pub flat_ko_modules: HashSet<String>,
+    pub has_nft_bin: bool,
+    pub preferred_iptables_bin: Option<String>,
+    pub has_ipset_bin: bool,
+}
+
+/// Kernel nftables & iptables/ipset module capability probe result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelCapabilities {
     pub has_nft_core: bool,
     pub has_nft_redir: bool,
     pub has_nft_tproxy: bool,
     pub has_nft_socket: bool,
+    pub has_nft_fib: bool,
+    pub has_iptables: bool,
+    pub has_ipset: bool,
+    pub has_xt_tproxy: bool,
+    pub has_xt_socket: bool,
+    pub has_xt_addrtype: bool,
+    pub preferred_iptables_bin: Option<String>,
 }
 
 impl KernelCapabilities {
-    /// Probes loaded modules from `/proc/modules` and `/sys/module/*`.
+    /// Probes kernel modules, built-ins, `modules.dep`, flat `/lib/modules/<kver>/*.ko`,
+    /// xtables targets/matches, and firewall binaries.
     pub fn probe_host() -> Self {
         let proc_modules = fs::read_to_string("/proc/modules").unwrap_or_default();
-        let has_sys = |name: &str| Path::new("/sys/module").join(name).exists();
-        Self::from_modules_and_probes(
-            &proc_modules,
-            has_sys("nf_tables"),
-            has_sys("nft_redir"),
-            has_sys("nft_tproxy"),
-            has_sys("nft_socket"),
-        )
+        let kver = fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let (modules_builtin, modules_dep, flat_ko_modules) = if kver.is_empty() {
+            (String::new(), String::new(), HashSet::new())
+        } else {
+            let mod_dir = Path::new("/lib/modules").join(&kver);
+            let mut flat = HashSet::new();
+            if let Ok(entries) = fs::read_dir(&mod_dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name.contains(".ko") {
+                            flat.insert(normalize_module_name(name));
+                        }
+                    }
+                }
+            }
+            (
+                fs::read_to_string(mod_dir.join("modules.builtin")).unwrap_or_default(),
+                fs::read_to_string(mod_dir.join("modules.dep")).unwrap_or_default(),
+                flat,
+            )
+        };
+        let ip_tables_targets =
+            fs::read_to_string("/proc/net/ip_tables_targets").unwrap_or_default();
+        let ip_tables_matches =
+            fs::read_to_string("/proc/net/ip_tables_matches").unwrap_or_default();
+
+        let mut sys_modules = HashSet::new();
+        for name in [
+            "nf_tables",
+            "nft_redir",
+            "nft_nat",
+            "nft_tproxy",
+            "nft_socket",
+            "nft_fib_inet",
+            "xt_TPROXY",
+            "xt_socket",
+            "xt_addrtype",
+            "ip_set",
+        ] {
+            if Path::new("/sys/module").join(name).exists() {
+                sys_modules.insert(normalize_module_name(name));
+            }
+        }
+
+        let has_nft_bin = find_executable(&["nft"]).is_some();
+        let preferred_iptables_bin = find_executable(&["iptables-legacy", "iptables"]);
+        let has_ipset_bin = find_executable(&["ipset"]).is_some();
+
+        Self::from_probe_inputs(&KernelProbeInputs {
+            proc_modules,
+            modules_builtin,
+            modules_dep,
+            ip_tables_targets,
+            ip_tables_matches,
+            sys_modules,
+            flat_ko_modules,
+            has_nft_bin,
+            preferred_iptables_bin,
+            has_ipset_bin,
+        })
+    }
+
+    /// Computes capabilities deterministically from raw proc/sysfs/module-index snapshots.
+    pub fn from_probe_inputs(input: &KernelProbeInputs) -> Self {
+        let loaded = parse_module_list(&input.proc_modules, false);
+        let builtin = parse_module_list(&input.modules_builtin, false);
+        let dep = parse_module_list(&input.modules_dep, true);
+
+        let has_mod = |name: &str| {
+            let norm = normalize_module_name(name);
+            input.sys_modules.contains(&norm)
+                || input.flat_ko_modules.contains(&norm)
+                || loaded.contains(&norm)
+                || builtin.contains(&norm)
+                || dep.contains(&norm)
+        };
+
+        let targets: HashSet<&str> = input.ip_tables_targets.lines().map(str::trim).collect();
+        let matches: HashSet<&str> = input.ip_tables_matches.lines().map(str::trim).collect();
+
+        Self {
+            has_nft_core: has_mod("nf_tables") && input.has_nft_bin,
+            has_nft_redir: has_mod("nft_redir") || has_mod("nft_nat"),
+            has_nft_tproxy: has_mod("nft_tproxy"),
+            has_nft_socket: has_mod("nft_socket"),
+            has_nft_fib: has_mod("nft_fib_inet"),
+            has_iptables: input.preferred_iptables_bin.is_some(),
+            has_ipset: input.has_ipset_bin,
+            has_xt_tproxy: targets.contains("TPROXY") || has_mod("xt_TPROXY"),
+            has_xt_socket: matches.contains("socket") || has_mod("xt_socket"),
+            has_xt_addrtype: matches.contains("addrtype") || has_mod("xt_addrtype"),
+            preferred_iptables_bin: input.preferred_iptables_bin.clone(),
+        }
     }
 
     /// Parses module capabilities from `/proc/modules` text and sysfs existence booleans.
@@ -60,37 +274,73 @@ impl KernelCapabilities {
         sys_nft_tproxy: bool,
         sys_nft_socket: bool,
     ) -> Self {
-        let loaded: HashSet<&str> = proc_modules
-            .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .collect();
-        Self {
-            has_nft_core: sys_nf_tables || loaded.contains("nf_tables"),
-            has_nft_redir: sys_nft_redir
-                || loaded.contains("nft_redir")
-                || loaded.contains("nft_nat"),
-            has_nft_tproxy: sys_nft_tproxy || loaded.contains("nft_tproxy"),
-            has_nft_socket: sys_nft_socket || loaded.contains("nft_socket"),
+        let mut sys_modules = HashSet::new();
+        if sys_nf_tables {
+            sys_modules.insert("nf_tables".into());
+        }
+        if sys_nft_redir {
+            sys_modules.insert("nft_redir".into());
+        }
+        if sys_nft_tproxy {
+            sys_modules.insert("nft_tproxy".into());
+        }
+        if sys_nft_socket {
+            sys_modules.insert("nft_socket".into());
+        }
+        Self::from_probe_inputs(&KernelProbeInputs {
+            proc_modules: proc_modules.to_string(),
+            sys_modules,
+            has_nft_bin: true,
+            ..KernelProbeInputs::default()
+        })
+    }
+
+    /// Chooses the active firewall backend: honors explicit override, else prefers `Nftables`,
+    /// falling back to `Iptables` when nftables is unavailable and both `iptables` + `ipset` exist.
+    pub fn select_backend(&self, requested: Option<FirewallBackend>) -> FirewallBackend {
+        if let Some(explicit) = requested {
+            return explicit;
+        }
+        if self.has_nft_core {
+            FirewallBackend::Nftables
+        } else if self.has_iptables && self.has_ipset {
+            FirewallBackend::Iptables
+        } else {
+            FirewallBackend::Nftables
         }
     }
 
-    /// Resolves `Auto` into `Tproxy` when both `nft_tproxy` and `nft_socket` are present,
-    /// falling back to `Redirect` otherwise (e.g., stock OpenWrt 25.12 AX3000T).
-    pub fn resolve_mode(&self, requested: TproxyMode) -> TproxyMode {
+    /// Resolves `Auto` into `Tproxy` or `Redirect` for the chosen firewall backend.
+    pub fn resolve_mode_for(&self, backend: FirewallBackend, requested: TproxyMode) -> TproxyMode {
         match requested {
-            TproxyMode::Auto => {
-                if self.has_nft_tproxy && self.has_nft_socket {
-                    TproxyMode::Tproxy
-                } else {
-                    TproxyMode::Redirect
+            TproxyMode::Auto => match backend {
+                FirewallBackend::Nftables => {
+                    if self.has_nft_tproxy && self.has_nft_socket {
+                        TproxyMode::Tproxy
+                    } else {
+                        TproxyMode::Redirect
+                    }
                 }
-            }
+                FirewallBackend::Iptables => {
+                    if self.has_xt_tproxy && self.has_xt_socket {
+                        TproxyMode::Tproxy
+                    } else {
+                        TproxyMode::Redirect
+                    }
+                }
+            },
             explicit => explicit,
         }
     }
+
+    /// Resolves `Auto` under `Nftables` into `Tproxy` when both `nft_tproxy` and `nft_socket`
+    /// are present, falling back to `Redirect` otherwise (e.g., stock OpenWrt AX3000T).
+    pub fn resolve_mode(&self, requested: TproxyMode) -> TproxyMode {
+        self.resolve_mode_for(FirewallBackend::Nftables, requested)
+    }
 }
 
-/// Parameters required to render standalone `table inet vilyr`.
+/// Parameters required to render standalone `table inet vilyr` or iptables/ipset rules.
 #[derive(Debug, Clone)]
 pub struct NftRenderParams {
     pub bypass_enabled: bool,
@@ -99,6 +349,8 @@ pub struct NftRenderParams {
     pub redir_port: u16,
     pub dns_listen_port: u16,
     pub dns_intercept: bool,
+    pub use_fib_guard: bool,
+    pub flush_dynamic_sets: bool,
     pub vps_endpoints: Vec<IpAddr>,
     pub static_proxy_v4_cidrs: Vec<String>,
     pub static_proxy_v6_cidrs: Vec<String>,
@@ -184,6 +436,8 @@ pub fn build_nft_params(
         redir_port: cfg.tuning.redir_port,
         dns_listen_port: cfg.tuning.dns_listen_port,
         dns_intercept: cfg.tuning.dns_listen_port > 0,
+        use_fib_guard: true,
+        flush_dynamic_sets: true,
         vps_endpoints,
         static_proxy_v4_cidrs: proxy_v4,
         static_proxy_v6_cidrs: proxy_v6,
@@ -370,8 +624,10 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
         // Let port 53 traffic fall through from mangle (-150) to dns_prerouting (dstnat - 10)
         out.push_str("        meta l4proto { tcp, udp } th dport 53 return\n");
     }
-    // Never proxy router-terminated traffic (Web UI, SSH, WAN return flows matching router IP)
-    out.push_str("        fib daddr type { local, broadcast, multicast } return\n");
+    if params.use_fib_guard {
+        // Never proxy router-terminated traffic (Web UI, SSH, WAN return flows matching router IP)
+        out.push_str("        fib daddr type { local, broadcast, multicast } return\n");
+    }
     out.push_str("        ip daddr @vps_endpoints_v4 return\n");
     out.push_str("        ip6 daddr @vps_endpoints_v6 return\n");
     out.push_str("        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return\n");
@@ -806,9 +1062,20 @@ fn netlink_add_proxy_ips_sync(
 pub type NftFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, RoutingError>> + Send + 'a>>;
 
 /// Abstraction over nftables execution (`SystemNftDriver` in production, `DryRunNftDriver` in tests).
+/// Firewall control plane abstraction implemented by nftables, iptables/ipset, and dry-run mocks.
 pub trait NftDriver: Send + Sync {
+    fn backend(&self) -> FirewallBackend {
+        FirewallBackend::Nftables
+    }
     fn check_syntax<'a>(&'a self, script: &'a str) -> NftFuture<'a, ()>;
     fn apply_script<'a>(&'a self, script: &'a str) -> NftFuture<'a, ()>;
+    fn apply_rules<'a>(&'a self, params: &'a NftRenderParams) -> NftFuture<'a, ()> {
+        Box::pin(async move {
+            let script = render_vilyr_ruleset(params)?;
+            self.check_syntax(&script).await?;
+            self.apply_script(&script).await
+        })
+    }
     fn add_proxy_ips<'a>(
         &'a self,
         v4: &'a [IpAddr],
@@ -945,55 +1212,7 @@ impl NftDriver for SystemNftDriver {
     }
 
     fn configure_tproxy_policy_routing<'a>(&'a self, enable: bool) -> NftFuture<'a, ()> {
-        Box::pin(async move {
-            let cmds: &[&[&str]] = if enable {
-                &[
-                    &["rule", "del", "fwmark", "0x1", "lookup", "100"],
-                    &["rule", "add", "fwmark", "0x1", "lookup", "100"],
-                    &[
-                        "route",
-                        "replace",
-                        "local",
-                        "0.0.0.0/0",
-                        "dev",
-                        "lo",
-                        "table",
-                        "100",
-                    ],
-                    &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
-                    &["-6", "rule", "add", "fwmark", "0x1", "lookup", "100"],
-                    &[
-                        "-6", "route", "replace", "local", "::/0", "dev", "lo", "table", "100",
-                    ],
-                ]
-            } else {
-                &[
-                    &["rule", "del", "fwmark", "0x1", "lookup", "100"],
-                    &["route", "flush", "table", "100"],
-                    &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
-                    &["-6", "route", "flush", "table", "100"],
-                ]
-            };
-            for args in cmds {
-                let is_cleanup = args.contains(&"del") || args.contains(&"flush");
-                match Command::new("ip").args(*args).output().await {
-                    Ok(out) if !out.status.success() && !is_cleanup => {
-                        let stderr = String::from_utf8_lossy(&out.stderr);
-                        tracing::warn!(
-                            "ip {} failed ({}): {}",
-                            args.join(" "),
-                            out.status,
-                            stderr.trim()
-                        );
-                    }
-                    Err(e) if !is_cleanup => {
-                        tracing::warn!("failed to run 'ip {}': {e}", args.join(" "));
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        })
+        Box::pin(configure_tproxy_policy_routing_ip("ip", enable))
     }
 
     fn teardown<'a>(&'a self) -> NftFuture<'a, ()> {
@@ -1002,6 +1221,70 @@ impl NftDriver for SystemNftDriver {
             self.run_nft(false, script).await
         })
     }
+}
+
+/// Configures Linux policy routing for TPROXY (`fwmark 0x1` -> table `100`, `pref 100`).
+/// IMPORTANT: Matches exact 32-bit `fwmark 0x1` (NOT masked `0x1/0x1`) because Xray sets `mark 255` (`0xff`).
+pub async fn configure_tproxy_policy_routing_ip(
+    ip_bin: &str,
+    enable: bool,
+) -> Result<(), RoutingError> {
+    let resolved_ip = if ip_bin == "ip" {
+        find_executable(&["ip"]).unwrap_or_else(|| "ip".into())
+    } else {
+        ip_bin.to_string()
+    };
+    let cmds: &[&[&str]] = if enable {
+        &[
+            &["rule", "del", "fwmark", "0x1", "lookup", "100"],
+            &[
+                "rule", "add", "fwmark", "0x1", "lookup", "100", "pref", "100",
+            ],
+            &[
+                "route",
+                "replace",
+                "local",
+                "0.0.0.0/0",
+                "dev",
+                "lo",
+                "table",
+                "100",
+            ],
+            &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
+            &[
+                "-6", "rule", "add", "fwmark", "0x1", "lookup", "100", "pref", "100",
+            ],
+            &[
+                "-6", "route", "replace", "local", "::/0", "dev", "lo", "table", "100",
+            ],
+        ]
+    } else {
+        &[
+            &["rule", "del", "fwmark", "0x1", "lookup", "100"],
+            &["route", "flush", "table", "100"],
+            &["-6", "rule", "del", "fwmark", "0x1", "lookup", "100"],
+            &["-6", "route", "flush", "table", "100"],
+        ]
+    };
+    for args in cmds {
+        let is_cleanup = args.contains(&"del") || args.contains(&"flush");
+        match Command::new(&resolved_ip).args(*args).output().await {
+            Ok(out) if !out.status.success() && !is_cleanup => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                tracing::warn!(
+                    "{resolved_ip} {} failed ({}): {}",
+                    args.join(" "),
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            Err(e) if !is_cleanup => {
+                tracing::warn!("failed to run '{resolved_ip} {}': {e}", args.join(" "));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// In-memory nftables mock driver capturing all rendered scripts & incremental element additions.
@@ -1081,6 +1364,8 @@ mod tests {
             redir_port: 12345,
             dns_listen_port: 5353,
             dns_intercept: true,
+            use_fib_guard: true,
+            flush_dynamic_sets: true,
             vps_endpoints: vec!["203.0.113.10".parse().expect("ip")],
             static_proxy_v4_cidrs: vec!["198.51.100.0/24".into()],
             static_proxy_v6_cidrs: vec!["2001:db8::/32".into()],
@@ -1091,6 +1376,13 @@ mod tests {
             bypass_macs: vec!["aa:bb:cc:dd:ee:01".into()],
             proxy_all_macs: Vec::new(),
         };
+
+        let no_fib_params = NftRenderParams {
+            use_fib_guard: false,
+            ..params.clone()
+        };
+        let no_fib_script = render_vilyr_ruleset(&no_fib_params).expect("render without fib");
+        assert!(!no_fib_script.contains("fib daddr type"));
 
         let script = render_vilyr_ruleset(&params).expect("render redirect");
         assert!(script.contains("table inet vilyr"));
@@ -1151,6 +1443,81 @@ mod tests {
         assert!(script.contains("meta l4proto != udp return"));
         assert!(script.contains("udp dport 53 return"));
         assert!(script.contains("reject\n"));
+    }
+
+    #[test]
+    fn probes_builtin_dep_fib_and_keenetic_iptables_capabilities() {
+        let minimal_openwrt = KernelCapabilities::from_probe_inputs(&KernelProbeInputs {
+            modules_builtin:
+                "kernel/net/netfilter/nf_tables.ko\nkernel/net/netfilter/nft_redir.ko\n".into(),
+            modules_dep:
+                "kernel/net/netfilter/nft-fib-inet.ko.xz: kernel/net/netfilter/nf_tables.ko\n"
+                    .into(),
+            has_nft_bin: true,
+            ..KernelProbeInputs::default()
+        });
+        assert!(minimal_openwrt.has_nft_core);
+        assert!(minimal_openwrt.has_nft_redir);
+        assert!(minimal_openwrt.has_nft_fib);
+        assert_eq!(
+            minimal_openwrt.select_backend(None),
+            FirewallBackend::Nftables
+        );
+
+        let keenetic = KernelCapabilities::from_probe_inputs(&KernelProbeInputs {
+            ip_tables_targets: "REDIRECT\nTPROXY\nMARK\n".into(),
+            ip_tables_matches: "socket\nset\n".into(),
+            preferred_iptables_bin: Some("/opt/sbin/iptables-legacy".into()),
+            has_ipset_bin: true,
+            ..KernelProbeInputs::default()
+        });
+        assert!(!keenetic.has_nft_core);
+        assert!(keenetic.has_iptables);
+        assert!(keenetic.has_ipset);
+        assert!(keenetic.has_xt_tproxy);
+        assert!(keenetic.has_xt_socket);
+        assert_eq!(keenetic.select_backend(None), FirewallBackend::Iptables);
+        assert_eq!(
+            keenetic.resolve_mode_for(FirewallBackend::Iptables, TproxyMode::Auto),
+            TproxyMode::Tproxy
+        );
+
+        let dep_without_nft_bin = KernelCapabilities::from_probe_inputs(&KernelProbeInputs {
+            modules_dep: "kernel/net/netfilter/nf_tables.ko:\n".into(),
+            has_nft_bin: false,
+            preferred_iptables_bin: Some("/sbin/iptables".into()),
+            has_ipset_bin: true,
+            ..KernelProbeInputs::default()
+        });
+        assert!(!dep_without_nft_bin.has_nft_core);
+        assert_eq!(
+            dep_without_nft_bin.select_backend(None),
+            FirewallBackend::Iptables
+        );
+
+        let mut flat = HashSet::new();
+        for fname in [
+            "xt_TPROXY.ko",
+            "xt_socket.ko",
+            "xt_addrtype.ko",
+            "nft_fib_inet.ko.xz",
+        ] {
+            flat.insert(normalize_module_name(fname));
+        }
+        let flat_caps = KernelCapabilities::from_probe_inputs(&KernelProbeInputs {
+            flat_ko_modules: flat,
+            preferred_iptables_bin: Some("/opt/sbin/iptables".into()),
+            has_ipset_bin: true,
+            ..KernelProbeInputs::default()
+        });
+        assert!(flat_caps.has_xt_tproxy);
+        assert!(flat_caps.has_xt_socket);
+        assert!(flat_caps.has_xt_addrtype);
+        assert!(flat_caps.has_nft_fib);
+        assert_eq!(
+            flat_caps.resolve_mode_for(FirewallBackend::Iptables, TproxyMode::Auto),
+            TproxyMode::Tproxy
+        );
     }
 
     #[test]

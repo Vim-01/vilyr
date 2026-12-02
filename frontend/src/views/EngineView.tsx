@@ -152,14 +152,42 @@ export function EngineView(): JSX.Element {
           <h3 className="card-title">{t('dualCoreTitle')}</h3>
           <div className="chip-row">
             <span className="chip">
-              nft_redir: {eng?.kernel_caps.has_nft_redir ? 'yes' : 'no'}
+              backend: {eng?.kernel_caps.backend ?? 'nftables'}
             </span>
-            <span className="chip">
-              nft_tproxy: {eng?.kernel_caps.has_nft_tproxy ? 'yes' : 'no'}
-            </span>
-            <span className="chip">
-              nft_socket: {eng?.kernel_caps.has_nft_socket ? 'yes' : 'no'}
-            </span>
+            {eng?.kernel_caps.backend === 'iptables' ? (
+              <>
+                <span className="chip">
+                  iptables: {eng.kernel_caps.has_iptables ? 'yes' : 'no'}
+                </span>
+                <span className="chip">
+                  ipset: {eng.kernel_caps.has_ipset ? 'yes' : 'no'}
+                </span>
+                <span className="chip">
+                  xt_TPROXY: {eng.kernel_caps.has_xt_tproxy ? 'yes' : 'no'}
+                </span>
+                <span className="chip">
+                  xt_socket: {eng.kernel_caps.has_xt_socket ? 'yes' : 'no'}
+                </span>
+                <span className="chip">
+                  xt_addrtype: {eng.kernel_caps.has_xt_addrtype ? 'yes' : 'no'}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="chip">
+                  nft_redir: {eng?.kernel_caps.has_nft_redir ? 'yes' : 'no'}
+                </span>
+                <span className="chip">
+                  nft_tproxy: {eng?.kernel_caps.has_nft_tproxy ? 'yes' : 'no'}
+                </span>
+                <span className="chip">
+                  nft_socket: {eng?.kernel_caps.has_nft_socket ? 'yes' : 'no'}
+                </span>
+                <span className="chip">
+                  nft_fib: {eng?.kernel_caps.has_nft_fib ? 'yes' : 'no'}
+                </span>
+              </>
+            )}
           </div>
         </div>
         <div className="grid-2">
@@ -191,7 +219,11 @@ export function EngineView(): JSX.Element {
                 <p className="muted" style={{ fontSize: '0.8rem', margin: '8px 0 12px' }}>
                   {kind === 'xray_core'
                     ? 'Full XHTTP, VLESS+REALITY, Hysteria2, and Go GOMEMLIMIT=40MiB GC profile.'
-                    : 'Zero-GC Rust data plane (XRAY_TUN_PROFILE=low-memory); requires Linux TPROXY (kmod-nft-tproxy + kmod-nft-socket), no Hysteria2 outbound.'}
+                    : `Zero-GC Rust data plane (XRAY_TUN_PROFILE=low-memory); requires Linux TPROXY (${
+                        eng?.kernel_caps.backend === 'iptables'
+                          ? 'xt_TPROXY + xt_socket'
+                          : 'kmod-nft-tproxy + kmod-nft-socket'
+                      }), no Hysteria2 outbound.`}
                 </p>
                 <RippleButton
                   size="sm"

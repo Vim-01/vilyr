@@ -8,13 +8,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Vim-01/vilyr"
 homepage = "https://github.com/Vim-01/vilyr"
-description = "Lightweight selective proxy and DNS-guided router for OpenWrt and Linux"
+description = "Lightweight selective proxy and DNS-guided router for OpenWrt, Keenetic/Netcraze, and Linux"
 
 [workspace.dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal"] }

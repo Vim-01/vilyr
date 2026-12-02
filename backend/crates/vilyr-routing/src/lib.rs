@@ -1,6 +1,7 @@
 pub mod cidr;
 pub mod dns;
 pub mod error;
+pub mod iptables;
 pub mod nft;
 pub mod sysctl;
 pub mod trie;
@@ -12,9 +13,11 @@ pub use dns::{
     RoutingState, TraceStage,
 };
 pub use error::RoutingError;
+pub use iptables::{IptablesBins, IptablesIpsetDriver};
 pub use nft::{
-    build_nft_params, is_valid_mac, render_add_proxy_ips_script, render_vilyr_ruleset,
-    DryRunNftDriver, KernelCapabilities, NftDriver, NftRenderParams, SystemNftDriver,
+    build_nft_params, find_executable, is_valid_mac, render_add_proxy_ips_script,
+    render_vilyr_ruleset, DryRunNftDriver, FirewallBackend, KernelCapabilities, KernelProbeInputs,
+    NftDriver, NftRenderParams, SystemNftDriver,
 };
 pub use sysctl::{SysctlManager, SysctlState};
 pub use trie::{normalize_domain, DomainTrie};

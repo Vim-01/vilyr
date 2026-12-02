@@ -203,10 +203,17 @@ export interface RollbackStatusView {
 }
 
 export interface KernelCapabilitiesView {
+  backend: 'nftables' | 'iptables';
   has_nft_core: boolean;
   has_nft_redir: boolean;
   has_nft_tproxy: boolean;
   has_nft_socket: boolean;
+  has_nft_fib: boolean;
+  has_iptables: boolean;
+  has_ipset: boolean;
+  has_xt_tproxy: boolean;
+  has_xt_socket: boolean;
+  has_xt_addrtype: boolean;
 }
 
 export interface StatusResponse {

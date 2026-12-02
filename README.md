@@ -1,74 +1,88 @@
-# Vilyr
+# Vilyr — Edge Selective Router
 
-Lightweight selective proxy and DNS-guided router for 256 MiB OpenWrt routers and Linux hosts.
+Lightweight Rust (`vilyrd` + `vilyrctl`) control plane, DNS-guided packet router, and embedded Web UI (~34 KiB gzipped) for **OpenWrt (`22.03 – 25.12+`)**, **Keenetic / Netcraze (`KeeneticOS 4.x + Entware`)**, and standalone Linux edge routers.
 
-**English** | [Русский](README.ru.md)
+## Architecture & Key Capabilities
 
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/Vim-01/vilyr)](https://github.com/Vim-01/vilyr/releases)
-[![CI](https://github.com/Vim-01/vilyr/actions/workflows/ci.yml/badge.svg)](https://github.com/Vim-01/vilyr/actions/workflows/ci.yml)
+- **Single Static Binary (`vilyrd` / `vilyrctl`)**: Async Tokio daemon embedding the Preact/Vite Web UI (`rust-embed`, HTTP+SSE, session cookies + CSRF, Argon2id, brute-force lockouts). No LuCI, Python, or Node runtime required on the router.
+- **Dual Firewall Backends (Auto-Detected)**:
+  - **OpenWrt / Modern Linux (`nftables`)**: Owns an isolated `table inet vilyr` (`fw4`-independent). Automatically probes `/proc/modules`, `/sys/module`, `modules.builtin`, and `modules.dep` for `nft_tproxy`, `nft_socket`, `nft_redir`, and `nft_fib_inet` (omitting `fib daddr type` automatically when `kmod-nft-fib` is absent on minimal images).
+  - **Keenetic / Netcraze / Legacy Linux (`iptables` + `ipset`)**: Manages `VILYR_*` custom chains (`VILYR_DIVERT` + `TPROXY`, or `REDIRECT` + UDP/QUIC guard) and `ipset` tables (`hash:ip` with TTL and `hash:net` with `/0` split to `/1`). Integrates with KeeneticOS NDM via `/opt/etc/ndm/netfilter.d/100-vilyr.sh` (`vilyrctl reload-firewall` -> debounced `SIGUSR1` without flushing learned dynamic proxy IPs or restarting Xray).
+- **Zero-Fork Dynamic Routing**: Dual-stack (`[::]:5353`) UDP/TCP DNS forwarder populates `proxy_v4`/`proxy_v6` directly via Linux `AF_NETLINK` `NFT_MSG_NEWSETELEM` batches on `nftables` or coalesced `ipset restore -exist` on `iptables`. First-run config auto-detects local `127.0.0.1:5053` (`https-dns-proxy`) via `/proc/net/udp{,6}` or falls back to `1.1.1.1:53`.
+- **Dual Proxy Core Engines**: Managed `Xray-core` (VLESS, XHTTP, Reality, Hysteria2, `access: "none"` + `loglevel: "warning"` to RAM `LogRing` with zero flash writes) and optional `xray-rust` (`Tproxy` required).
+- **Dead-Man's-Switch & Rich Telemetry**: 30s auto-rollback on tunnel/engine activation with built-in SOCKS5 probe (`POST /api/v1/activation/probe`), emergency bypass (`vilyrctl bypass on`), and `Live / 1m / 5m / 15m / Avg / Peak` router telemetry (CPU %, softirq %, RAM, Xray RSS/FDs, conntrack, sockets, WAN Mbps/pps, SoC temperature).
 
-## Capabilities
+## Supported Architectures
 
-- **Dual-core supervisor (`vilyr-core`)**: Manages `Xray-core` (Go, capped with `GOMEMLIMIT=40MiB`, `GOGC=50`, `GODEBUG=madvdontneed=1`, `GOMAXPROCS=2`) and `xray-rust` (`XRAY_TUN_PROFILE=low-memory`), with pre-flight dry-run validation and 30s auto-rollback.
-- **Transports & OOM guardrails**: First-class `XHTTP` (`auto`, `stream-one`, `packet-up`, `stream-up`, `xmux`, `xPaddingObfsMode`, nested `downloadSettings`), `VLESS + REALITY`, and `Hysteria2` (`ALPN h3`, `finalmask` Salamander/brutal, `pinnedPeerCertSha256`) with 256 MiB OOM guardrails.
-- **Zero-`.dat` selective routing (`vilyr-routing`)**: Reversed-label `DomainTrie` + coalesced IPv4/IPv6 `CidrSet` paired with a dual-stack RFC 1035 DNS forwarder (`[::]:5353`) that populates standalone `table inet vilyr` (`nftables`, auto-probing `Redirect` vs `Tproxy`) before returning DNS replies.
-- **Single-binary Material You UI (`vilyr-web`, `frontend/`)**: Preact + TypeScript UI (`< 80 KiB` gzipped) embedded into `vilyrd` (`--features embed-ui`), with Argon2id (`16 MiB` single-flight) + CSRF auth, RU/EN localization, dynamic OKLCH palettes, and SSE telemetry.
+Static musl releases are published for:
 
-## Requirements
+- `x86_64` (`vilyrd-linux-x86_64-musl`)
+- `aarch64` (`vilyrd-linux-aarch64-musl` — e.g. Xiaomi AX3000T / Filogic, RPi4/5, ARM64 routers)
+- `armv7` (`vilyrd-linux-armv7-musleabihf` — ARMv7 OpenWrt & Keenetic routers)
 
-- Linux host or OpenWrt 25.12+ router (`nftables` with `nft` CLI).
-- Installed proxy core binary: `xray` (`Xray-core`) or `xray-rust`.
-- **Kernel mode note**: `xray-rust` requires `Tproxy` (`kmod-nft-tproxy` and `kmod-nft-socket` on OpenWrt); kernels supporting only `Redirect` work with `Xray-core` (`vilyr` blocks switching to `xray-rust` on `Redirect`-only kernels).
+> **Note on MIPS/MIPSEL**: 32-bit `mips` / `mipsel` routers are unsupported due to upstream `ring` crate architecture constraints.
 
-## Installation (OpenWrt `aarch64`)
+## Installation on OpenWrt (`22.03 – 25.12+`)
+
+Both `apk` (24.10+ / 25.x) and `opkg` (22.03 / 23.05 / 24.10) are supported.
+
+### One-Line Installer
 
 ```sh
-# Copy static vilyrd binary from Releases and create the CLI symlink
-install -m 0755 vilyrd-linux-aarch64-musl /usr/bin/vilyrd
-ln -sf /usr/bin/vilyrd /usr/bin/vilyrctl
-
-# Install and enable the procd service
-install -m 0755 vilyrd.init /etc/init.d/vilyrd
-/etc/init.d/vilyrd enable
-/etc/init.d/vilyrd start
+curl -fsSL https://github.com/Vim-01/vilyr/releases/latest/download/vilyr-openwrt-install.sh | sh
 ```
 
-Open `http://<router-ip>:18443` from your LAN (initial setup is restricted to RFC1918/localhost interfaces).
+*(If `curl` is not installed yet, use `uclient-fetch -O - ... | sh`.)*
 
-## CLI
+### Manual OpenWrt Setup (BusyBox-Safe)
 
-| Command | Purpose |
-|---|---|
-| `vilyrd [--state-dir DIR] [--listen HOST:PORT] [--dry-run-nft] [--no-dns]` | Run daemon, DNS forwarder, core supervisor, and web UI |
-| `vilyrd --version` / `vilyrd -V` | Print binary version |
-| `vilyrctl status [--state-dir DIR]` | Show runtime core and routing status |
-| `vilyrctl bypass <on\|off> [--state-dir DIR]` | Toggle traffic bypass via SSH |
-| `vilyrctl trace <domain-or-ip> [--mac MAC] [--state-dir DIR]` | Trace rule decision for a target or LAN MAC |
-| `vilyrctl diag [--state-dir DIR]` | Print redacted diagnostics JSON |
-| `vilyrctl parse <uri>` | Parse and validate a `vless://` or `hy2://` URI |
+1. Install packages (`apk add` or `opkg install`):
+   - Required: `nftables-json` *(or `nftables`)*, `kmod-nft-nat`, `kmod-nft-redir`, `ip-full`, `ca-bundle`, `xray-core`
+   - Recommended: `kmod-nft-fib` (router-terminated local/WAN guard)
+   - Required for **full UDP/QUIC (`Tproxy` mode)** even with `Xray-core`: `kmod-nft-tproxy`, `kmod-nft-socket` *(without them, Vilyr automatically selects `Redirect` TCP mode + ICMP-reject UDP/QUIC guard)*
+2. Place binary using `mv`/`cp` + `chmod` *(stock BusyBox lacks the GNU `install` command)*:
+   ```sh
+   rm -f /usr/bin/vilyrd
+   mv /tmp/vilyrd-linux-aarch64-musl /usr/bin/vilyrd
+   chmod 0755 /usr/bin/vilyrd
+   ln -sf /usr/bin/vilyrd /usr/bin/vilyrctl
+   ```
+3. Install [`deploy/openwrt/vilyrd.init`](deploy/openwrt/vilyrd.init) to `/etc/init.d/vilyrd`, `chmod 0755 /etc/init.d/vilyrd`, then run `/etc/init.d/vilyrd enable && /etc/init.d/vilyrd start`.
+4. Open `http://<router-ip>:18443` and create your admin account.
 
-## Build from Source
+> **OpenWrt `dnsmasq` integration**: If you want router LAN DNS on port 53 forwarded into Vilyr without nftables `dns_prerouting` or using `https-dns-proxy` on `127.0.0.1:5053`, configure `upstream_dns` in **Engine** (Vilyr auto-selects `127.0.0.1:5053` when active on first run, else `1.1.1.1:53`).
 
-```bash
-# Single-binary builds (frontend + embed-ui Rust release)
-./scripts/build-release.sh host
-./scripts/build-release.sh aarch64-musl
+## Installation on Keenetic / Netcraze (`KeeneticOS 4.x + Entware`)
 
-# Verification
-cd frontend && pnpm exec tsc --noEmit && pnpm run build
-cd ../backend
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --features vilyr-web/embed-ui -- -D warnings
-cargo test --workspace --locked --features vilyr-web/embed-ui
+Requires **Entware (`/opt/bin/opkg`)** on USB storage or internal flash, plus **Netfilter kernel modules** OS component in Keenetic Web UI for full TPROXY UDP/QUIC support (otherwise Vilyr runs safely in `Redirect` mode).
+
+### One-Line Entware Installer
+
+```sh
+curl -fsSL https://github.com/Vim-01/vilyr/releases/latest/download/vilyr-keenetic-install.sh | sh
 ```
 
-## Security & Fail-Safe
+The installer sets up:
+- Entware dependencies (`iptables`, `ipset`, `ip-full`, `ca-bundle`, `curl`, optional `xray-core`)
+- `/opt/sbin/vilyrd` & symlink `/opt/sbin/vilyrctl`
+- State directory `/opt/etc/vilyr` (auto-detected by `vilyrd`/`vilyrctl`)
+- Init script `/opt/etc/init.d/S99vilyrd`
+- Keenetic NDM netfilter hook [`deploy/keenetic/100-vilyr.sh`](deploy/keenetic/100-vilyr.sh) at `/opt/etc/ndm/netfilter.d/100-vilyr.sh`, calling `vilyrctl reload-firewall` (`SIGUSR1` debounced reapply) whenever KeeneticOS NDM rebuilds firewall chains.
 
-- State directory (`/etc/vilyr`) is `0700`; `config.json`, `auth.json`, `core.json`, and snapshots are atomically written with `0600`.
-- Secrets (`node.secret`, `tls.short_id`, `hy2_obfs_password`, `download_settings.short_id`, subscription URLs) are redacted from logs, diagnostics, exports, and API responses (`__UNCHANGED__`).
-- Crash-loop `SafeMode` flushes `table inet vilyr` rules to fail open; core/routing changes use a 30s Dead-Man's-Switch auto-rollback unless confirmed.
+## CLI & Development
 
-## License
+```sh
+vilyrctl status
+vilyrctl bypass on|off
+vilyrctl reload-firewall
+vilyrctl trace youtube.com
+vilyrctl diag
+vilyrd --firewall-backend auto|nftables|iptables --state-dir /etc/vilyr
+```
 
-GNU AGPL-3.0-only — see [LICENSE](LICENSE).
+Build locally:
+
+```sh
+./scripts/build-release.sh host        # native binary -> dist/
+./scripts/build-release.sh all         # x86_64, aarch64, armv7 static musl binaries (uses cross)
+```

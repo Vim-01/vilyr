@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- **Universal OpenWrt (`22.03`–`25.12+`) & Multi-Arch Static Builds**: Static musl binaries for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and `armv7-unknown-linux-musleabihf` alongside `deploy/openwrt/install.sh` (supporting both `apk` and `opkg`, BusyBox-safe file installation, and automatic `kmod-nft-*` installation).
+- **Keenetic & Netcraze (`KeeneticOS 4.x` + Entware) Support**: New `IptablesIpsetDriver` (`iptables`/`iptables-legacy` + `ipset` + `VILYR_DIVERT` TPROXY / Redirect + UDP/QUIC guard), debounced `SIGUSR1` + `vilyrctl reload-firewall` hot firewall re-apply preserving dynamic `ipset` entries, Entware DHCP lease discovery (`/opt/var/lib/misc/dnsmasq.leases`), and `deploy/keenetic/{S99vilyrd,100-vilyr.sh,install.sh}`.
+- **`nft_fib_inet` Capability Probe & First-Run Auto-Detection**: Probing `/proc/modules`, `/sys/module`, `modules.builtin`, and `modules.dep` automatically omits `fib daddr type` when `kmod-nft-fib` is absent on minimal OpenWrt; first-run config auto-detects `127.0.0.1:5053` via `/proc/net/udp{,6}` (falling back to `1.1.1.1:53`) and locates installed `xray` binaries under `/usr/bin`, `/opt/sbin`, or `/opt/bin`.
+
+### Fixed
+- Silenced Xray-core per-connection `accepted tcp:...` log floods via `"access": "none"` while retaining `"loglevel": "warning"` in RAM `LogRing`.
+- Updated `release.yml` `x86_64` build from dynamically linked glibc to static `x86_64-unknown-linux-musl` so binaries run on all `x86_64` OpenWrt and Linux distributions.
+- Aligned documentation (`README.md`, `README.ru.md`) with embedded UI size (`~34 KiB` gz), `kmod-nft-fib`, `ip-full`, `Tproxy` UDP/QUIC requirements on `Xray-core`, `OpenWrt 22.03–25.12+`, and KeeneticOS/Netcraze setup.
+
 ## [0.1.6] - 2026-12-02
 
 ### Added

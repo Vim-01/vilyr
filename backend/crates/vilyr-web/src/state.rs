@@ -13,8 +13,8 @@ use vilyr_core::{
     ProtocolKind, TproxyMode,
 };
 use vilyr_routing::{
-    build_nft_params, render_vilyr_ruleset, DnsIpCache, KernelCapabilities, NftDriver,
-    RoutingState, SysctlManager,
+    build_nft_params, DnsIpCache, FirewallBackend, KernelCapabilities, NftDriver, RoutingState,
+    SysctlManager,
 };
 
 /// Shared runtime application state injected into Axum handlers.
@@ -27,6 +27,7 @@ pub struct AppState {
     pub auth: Arc<AuthManager>,
     pub supervisor: Arc<EngineSupervisor>,
     pub nft: Arc<dyn NftDriver>,
+    pub firewall_backend: FirewallBackend,
     pub kernel_caps: KernelCapabilities,
     pub sysctl: Arc<Mutex<SysctlManager>>,
     pub rollback: Arc<Mutex<RollbackState>>,
@@ -62,6 +63,8 @@ impl AppState {
         let auth = AuthManager::new(store.state_dir())?;
         let (shutdown, _) = watch::channel(false);
 
+        let firewall_backend = nft.backend();
+
         Ok(Self {
             store: Arc::new(store),
             config: Arc::new(RwLock::new(cfg)),
@@ -70,6 +73,7 @@ impl AppState {
             auth: Arc::new(auth),
             supervisor: Arc::new(supervisor),
             nft,
+            firewall_backend,
             kernel_caps,
             sysctl: Arc::new(Mutex::new(sysctl)),
             rollback: Arc::new(Mutex::new(RollbackState::default())),
@@ -83,10 +87,59 @@ impl AppState {
     }
 
     pub fn effective_tproxy_mode(&self, cfg: &AppConfig) -> TproxyMode {
-        self.kernel_caps.resolve_mode(cfg.tuning.tproxy_mode)
+        self.kernel_caps
+            .resolve_mode_for(self.firewall_backend, cfg.tuning.tproxy_mode)
     }
 
-    /// Validates config, builds routing structures, applies `table inet vilyr`, clears DNS cache,
+    async fn apply_firewall_for_cfg(
+        &self,
+        cfg: &AppConfig,
+        sup_status: CoreStatus,
+        refilter_cidrs: &str,
+        flush_dynamic_sets: bool,
+    ) -> Result<(), WebError> {
+        // Fail open whenever core is SafeMode or Stopped so firewall never redirects into a dead port.
+        let effective_bypass =
+            cfg.bypass_enabled || matches!(sup_status, CoreStatus::SafeMode | CoreStatus::Stopped);
+        let mut fw_cfg = cfg.clone();
+        fw_cfg.bypass_enabled = effective_bypass;
+
+        let eff_mode = self.effective_tproxy_mode(cfg);
+        let mut params = build_nft_params(&fw_cfg, eff_mode, refilter_cidrs)?;
+        params.use_fib_guard = match self.firewall_backend {
+            FirewallBackend::Nftables => self.kernel_caps.has_nft_fib,
+            FirewallBackend::Iptables => self.kernel_caps.has_xt_addrtype,
+        };
+        params.flush_dynamic_sets = flush_dynamic_sets;
+
+        self.nft.apply_rules(&params).await?;
+        let need_tproxy_policy = !effective_bypass
+            && cfg.routing.preset != vilyr_core::RoutingPreset::DirectOnly
+            && eff_mode == TproxyMode::Tproxy;
+        self.nft
+            .configure_tproxy_policy_routing(need_tproxy_policy)
+            .await?;
+        Ok(())
+    }
+
+    /// Re-applies kernel firewall & policy routing rules without flushing dynamic proxy sets
+    /// on iptables, restarting Xray, or writing flash (used on Keenetic NDM netfilter hooks).
+    pub async fn reapply_firewall(&self) -> Result<(), WebError> {
+        let cfg = self.config.read().await.clone();
+        let sup = self.supervisor.snapshot().await;
+        let refilter_cidrs =
+            fs::read_to_string(self.store.refilter_cidr_path()).unwrap_or_default();
+        self.apply_firewall_for_cfg(&cfg, sup.status, &refilter_cidrs, false)
+            .await?;
+        // `render_vilyr_ruleset` flushes `table inet vilyr` (`proxy_v4`/`proxy_v6` included),
+        // so clear `DnsIpCache` on nftables to avoid skipping re-insertion for cached domains.
+        if self.firewall_backend == FirewallBackend::Nftables {
+            self.dns_cache.clear().await;
+        }
+        Ok(())
+    }
+
+    /// Validates config, builds routing structures, applies firewall rules, clears DNS cache,
     /// and ONLY THEN atomically persists `config.json`.
     pub async fn commit_config_and_routing(&self, new_cfg: AppConfig) -> Result<(), WebError> {
         for node in &new_cfg.nodes {
@@ -105,26 +158,9 @@ impl AppState {
         )?);
         drop(refilter_domains);
         let sup = self.supervisor.snapshot().await;
-        // Fail open whenever core is SafeMode or Stopped so nftables never redirects into a dead port.
-        let effective_bypass = new_cfg.bypass_enabled
-            || matches!(sup.status, CoreStatus::SafeMode | CoreStatus::Stopped);
-        let mut nft_cfg = new_cfg.clone();
-        nft_cfg.bypass_enabled = effective_bypass;
-
-        let eff_mode = self.effective_tproxy_mode(&new_cfg);
-        let params = build_nft_params(&nft_cfg, eff_mode, &refilter_cidrs)?;
-        drop(refilter_cidrs);
-        let script = render_vilyr_ruleset(&params)?;
-        drop(params);
-
-        self.nft.apply_script(&script).await?;
-        drop(script);
-        let need_tproxy_policy = !effective_bypass
-            && new_cfg.routing.preset != vilyr_core::RoutingPreset::DirectOnly
-            && eff_mode == TproxyMode::Tproxy;
-        self.nft
-            .configure_tproxy_policy_routing(need_tproxy_policy)
+        self.apply_firewall_for_cfg(&new_cfg, sup.status, &refilter_cidrs, true)
             .await?;
+        drop(refilter_cidrs);
 
         self.dns_cache.clear().await;
         self.store.save(&new_cfg)?;
@@ -242,7 +278,7 @@ impl AppState {
     }
 }
 
-/// Checks whether the selected engine is compatible with the effective nftables packet interception mode.
+/// Checks whether the selected engine is compatible with the effective packet interception mode.
 pub fn engine_compatible_with_mode(
     engine: vilyr_core::EngineKind,
     effective_mode: vilyr_core::TproxyMode,
@@ -251,7 +287,7 @@ pub fn engine_compatible_with_mode(
         && effective_mode == vilyr_core::TproxyMode::Redirect
     {
         return Err(WebError::BadRequest(
-            "xray-rust requires Linux TPROXY (kmod-nft-tproxy + kmod-nft-socket); this kernel is in Redirect mode — install kmod-nft-tproxy or keep Xray-core".into(),
+            "xray-rust requires Linux TPROXY (nftables nft_tproxy+nft_socket or xtables xt_TPROXY+xt_socket); this kernel is in Redirect mode — ensure TPROXY modules are available or keep Xray-core".into(),
         ));
     }
     Ok(())

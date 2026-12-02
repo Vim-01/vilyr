@@ -1,7 +1,7 @@
 use clap_free_args::{parse_args, CliCommand};
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -10,10 +10,10 @@ use tracing::{error, info, warn};
 use vilyr_core::config::atomic_write_0600;
 use vilyr_core::{
     engine_binary_path, mask_url_secrets, parse_node_uri, redact_log_line, render_core_config,
-    AppConfig, ConfigStore, CoreStatus, RoutingPreset, TproxyMode,
+    AppConfig, ConfigStore, CoreStatus, RoutingPreset,
 };
 use vilyr_routing::{
-    build_nft_params, render_vilyr_ruleset, start_dns_forwarder, DryRunNftDriver,
+    build_nft_params, start_dns_forwarder, DryRunNftDriver, FirewallBackend, IptablesIpsetDriver,
     KernelCapabilities, NftDriver, RoutingState, SysctlManager, SystemNftDriver,
 };
 use vilyr_web::{
@@ -22,6 +22,86 @@ use vilyr_web::{
 };
 
 const DEFAULT_STATE_DIR: &str = "/etc/vilyr";
+
+pub(crate) fn detect_default_state_dir() -> PathBuf {
+    if Path::new("/opt/etc/vilyr").exists()
+        || (Path::new("/opt/etc").exists() && !Path::new("/etc/openwrt_release").exists())
+    {
+        PathBuf::from("/opt/etc/vilyr")
+    } else {
+        PathBuf::from(DEFAULT_STATE_DIR)
+    }
+}
+
+fn proc_udp_has_port(content: &str, hex_port: &str) -> bool {
+    content.lines().skip(1).any(|line| {
+        line.split_whitespace().nth(1).is_some_and(|local| {
+            local
+                .to_ascii_uppercase()
+                .ends_with(&format!(":{hex_port}"))
+        })
+    })
+}
+
+pub(crate) fn detect_first_run_upstream_dns_from(udp4: &str, udp6: &str) -> String {
+    // Port 5053 = 0x13BD (OpenWrt https-dns-proxy)
+    if proc_udp_has_port(udp4, "13BD") || proc_udp_has_port(udp6, "13BD") {
+        "127.0.0.1:5053".to_string()
+    } else {
+        "1.1.1.1:53".to_string()
+    }
+}
+
+fn find_allowlisted_bin(candidates: &[&str]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|p| Path::new(p).is_file())
+        .map(|p| (*p).to_string())
+}
+
+fn bootstrap_first_run_config(
+    store: &ConfigStore,
+) -> Result<AppConfig, Box<dyn std::error::Error>> {
+    if store.config_path().exists() {
+        return Ok(store.load()?);
+    }
+    let mut cfg = store.load()?;
+    let udp4 = fs::read_to_string("/proc/net/udp").unwrap_or_default();
+    let udp6 = fs::read_to_string("/proc/net/udp6").unwrap_or_default();
+    cfg.tuning.upstream_dns = detect_first_run_upstream_dns_from(&udp4, &udp6);
+    if cfg.tuning.upstream_dns == "1.1.1.1:53" && cfg.tuning.upstream_dns_fallback == "1.1.1.1:53" {
+        cfg.tuning.upstream_dns_fallback = "8.8.8.8:53".to_string();
+    }
+    if let Some(xray) = find_allowlisted_bin(&[
+        "/usr/bin/xray",
+        "/opt/sbin/xray",
+        "/opt/bin/xray",
+        "/usr/local/bin/xray",
+    ]) {
+        cfg.tuning.xray_bin_path = xray;
+    }
+    if let Some(xray_rs) = find_allowlisted_bin(&[
+        "/usr/bin/xray-rust",
+        "/opt/sbin/xray-rust",
+        "/opt/bin/xray-rust",
+        "/usr/local/bin/xray-rust",
+    ]) {
+        cfg.tuning.xray_rust_bin_path = xray_rs;
+    }
+    store.save(&cfg)?;
+    Ok(cfg)
+}
+
+fn build_firewall_driver(dry_run: bool, backend: FirewallBackend) -> Arc<dyn NftDriver> {
+    if dry_run {
+        Arc::new(DryRunNftDriver::new())
+    } else {
+        match backend {
+            FirewallBackend::Nftables => Arc::new(SystemNftDriver::default()),
+            FirewallBackend::Iptables => Arc::new(IptablesIpsetDriver::default()),
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -46,6 +126,12 @@ async fn main() {
         }
         Ok(CliCommand::Bypass { state_dir, enabled }) => {
             if let Err(err) = cmd_bypass(&state_dir, enabled).await {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
+        }
+        Ok(CliCommand::ReloadFirewall { state_dir }) => {
+            if let Err(err) = cmd_reload_firewall(&state_dir) {
                 eprintln!("error: {err}");
                 std::process::exit(1);
             }
@@ -90,14 +176,11 @@ async fn main() {
 
 async fn run_daemon(opts: clap_free_args::DaemonOpts) -> Result<(), Box<dyn std::error::Error>> {
     let store = ConfigStore::new(&opts.state_dir)?;
+    let cfg = bootstrap_first_run_config(&store)?;
     let kernel_caps = KernelCapabilities::probe_host();
-    let nft: Arc<dyn NftDriver> = if opts.dry_run_nft {
-        Arc::new(DryRunNftDriver::new())
-    } else {
-        Arc::new(SystemNftDriver::default())
-    };
+    let backend = kernel_caps.select_backend(opts.firewall_backend);
+    let nft = build_firewall_driver(opts.dry_run_nft, backend);
     let mut sysctl = SysctlManager::default();
-    let cfg = store.load()?;
     if cfg.tuning.low_ram_sysctl {
         if let Err(e) = sysctl.apply_low_ram() {
             warn!("failed to apply low-ram sysctl on startup: {e}");
@@ -106,6 +189,12 @@ async fn run_daemon(opts: clap_free_args::DaemonOpts) -> Result<(), Box<dyn std:
 
     let state = AppState::initialize(store, Arc::clone(&nft), kernel_caps, sysctl, true)?;
     let cfg_now = state.config.read().await.clone();
+    info!(
+        "vilyrd initialized: backend={}, mode={:?}, state_dir={}",
+        state.firewall_backend.as_str(),
+        state.effective_tproxy_mode(&cfg_now),
+        state.store.state_dir().display()
+    );
 
     let pid_path = state.store.state_dir().join("runtime/vilyrd.pid");
     if let Err(e) = atomic_write_0600(&pid_path, std::process::id().to_string().as_bytes()) {
@@ -360,6 +449,36 @@ async fn run_daemon(opts: clap_free_args::DaemonOpts) -> Result<(), Box<dyn std:
         });
     }
 
+    // SIGUSR1 handler for debounced firewall re-apply (e.g., Keenetic NDM netfilter.d hook)
+    #[cfg(unix)]
+    {
+        let state_usr1 = state.clone();
+        tokio::spawn(async move {
+            if let Ok(mut usr1) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+            {
+                while usr1.recv().await.is_some() {
+                    loop {
+                        tokio::select! {
+                            more = usr1.recv() => {
+                                if more.is_none() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(200)) => break,
+                        }
+                    }
+                    let _lock = state_usr1.mutation_lock.lock().await;
+                    if let Err(e) = state_usr1.reapply_firewall().await {
+                        warn!("SIGUSR1 firewall reapply failed: {e}");
+                    } else {
+                        info!("re-applied firewall rules on SIGUSR1");
+                    }
+                }
+            }
+        });
+    }
+
     let listen_str = opts
         .listen
         .unwrap_or_else(|| cfg_now.access.listen_addr.clone());
@@ -436,7 +555,8 @@ fn cmd_status(state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let store = ConfigStore::new(state_dir)?;
     let cfg = store.load()?;
     let caps = KernelCapabilities::probe_host();
-    let mode = caps.resolve_mode(cfg.tuning.tproxy_mode);
+    let backend = caps.select_backend(None);
+    let mode = caps.resolve_mode_for(backend, cfg.tuning.tproxy_mode);
     let tel = collect_telemetry(None, state_dir);
     let devices = discover_lan_devices();
     let active_name = cfg
@@ -444,6 +564,7 @@ fn cmd_status(state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .map(|n| n.name.as_str())
         .unwrap_or("<none>");
     println!("vilyrd state_dir   : {}", state_dir.display());
+    println!("firewall_backend   : {}", backend.as_str());
     println!("bypass_enabled     : {}", cfg.bypass_enabled);
     println!("engine             : {:?}", cfg.tuning.engine);
     println!("active_node        : {active_name}");
@@ -462,35 +583,60 @@ async fn cmd_bypass(state_dir: &Path, enabled: bool) -> Result<(), Box<dyn std::
     let store = ConfigStore::new(state_dir)?;
     let mut cfg = store.load()?;
     cfg.bypass_enabled = enabled;
-
-    let caps = KernelCapabilities::probe_host();
-    let mode = caps.resolve_mode(cfg.tuning.tproxy_mode);
-    let cidrs_txt = fs::read_to_string(store.refilter_cidr_path()).unwrap_or_default();
-    let params = build_nft_params(&cfg, mode, &cidrs_txt)?;
-    let script = render_vilyr_ruleset(&params)?;
-
     store.save(&cfg)?;
 
-    let nft = SystemNftDriver::default();
-    if let Err(e) = nft.apply_script(&script).await {
-        warn!("nft apply_script warning: {e}");
-    }
-    let need_policy = !cfg.bypass_enabled && mode == TproxyMode::Tproxy;
-    let _ = nft.configure_tproxy_policy_routing(need_policy).await;
+    if enabled {
+        // Emergency fail-open bypass can safely flush/detach firewall rules immediately
+        // even when vilyrd is stopped or unresponsive.
+        let caps = KernelCapabilities::probe_host();
+        let backend = caps.select_backend(None);
+        let mode = caps.resolve_mode_for(backend, cfg.tuning.tproxy_mode);
+        let cidrs_txt = fs::read_to_string(store.refilter_cidr_path()).unwrap_or_default();
+        let mut params = build_nft_params(&cfg, mode, &cidrs_txt)?;
+        params.use_fib_guard = match backend {
+            FirewallBackend::Nftables => caps.has_nft_fib,
+            FirewallBackend::Iptables => caps.has_xt_addrtype,
+        };
 
-    // Notify running vilyrd daemon to reload config & sync core state via SIGHUP
+        let driver = build_firewall_driver(false, backend);
+        if let Err(e) = driver.apply_rules(&params).await {
+            warn!("firewall apply_rules warning: {e}");
+        }
+        let _ = driver.configure_tproxy_policy_routing(false).await;
+        signal_daemon_pid(state_dir, libc::SIGHUP);
+    } else if !signal_daemon_pid(state_dir, libc::SIGHUP) {
+        // Never install live intercept rules into a dead redir_port when vilyrd is not running.
+        eprintln!(
+            "warning: vilyrd is not running ({}); saved bypass_enabled=false without modifying live firewall rules — start vilyrd to activate",
+            state_dir.display()
+        );
+    }
+
+    println!("bypass_enabled set to {enabled}");
+    Ok(())
+}
+
+fn signal_daemon_pid(state_dir: &Path, sig: libc::c_int) -> bool {
     let pid_path = state_dir.join("runtime/vilyrd.pid");
     if let Ok(raw_pid) = fs::read_to_string(&pid_path) {
         if let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>() {
             if pid > 0 {
-                unsafe {
-                    libc::kill(pid, libc::SIGHUP);
-                }
+                return unsafe { libc::kill(pid, sig) } == 0;
             }
         }
     }
+    false
+}
 
-    println!("bypass_enabled set to {enabled}");
+fn cmd_reload_firewall(state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if signal_daemon_pid(state_dir, libc::SIGUSR1) {
+        println!("sent SIGUSR1 to vilyrd ({})", state_dir.display());
+    } else {
+        println!(
+            "vilyrd is not running ({}); skipping SIGUSR1",
+            state_dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -498,6 +644,7 @@ fn cmd_diag(state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let store = ConfigStore::new(state_dir)?;
     let mut cfg = store.load()?;
     let caps = KernelCapabilities::probe_host();
+    let backend = caps.select_backend(None);
     let tel = collect_telemetry(None, state_dir);
     let secrets: Vec<String> = cfg
         .all_secrets()
@@ -511,7 +658,14 @@ fn cmd_diag(state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let exported = redact_log_line(&store.export_masked(&cfg)?, &secret_refs);
     let core_rendered = cfg
         .active_node()
-        .and_then(|n| render_core_config(&cfg, n, caps.resolve_mode(cfg.tuning.tproxy_mode)).ok())
+        .and_then(|n| {
+            render_core_config(
+                &cfg,
+                n,
+                caps.resolve_mode_for(backend, cfg.tuning.tproxy_mode),
+            )
+            .ok()
+        })
         .map(|v| {
             redact_log_line(
                 &serde_json::to_string_pretty(&v).unwrap_or_default(),
@@ -522,11 +676,18 @@ fn cmd_diag(state_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let bundle = serde_json::json!({
         "telemetry": tel,
+        "firewall_backend": backend,
         "kernel_caps": {
             "has_nft_core": caps.has_nft_core,
             "has_nft_redir": caps.has_nft_redir,
             "has_nft_tproxy": caps.has_nft_tproxy,
             "has_nft_socket": caps.has_nft_socket,
+            "has_nft_fib": caps.has_nft_fib,
+            "has_iptables": caps.has_iptables,
+            "has_ipset": caps.has_ipset,
+            "has_xt_tproxy": caps.has_xt_tproxy,
+            "has_xt_socket": caps.has_xt_socket,
+            "has_xt_addrtype": caps.has_xt_addrtype,
         },
         "active_binary_exists": bin_exists,
         "masked_config": serde_json::from_str::<serde_json::Value>(&exported).unwrap_or_default(),
@@ -555,10 +716,11 @@ fn print_usage() {
     println!(
         "Vilyr — Edge Selective Router\n\n\
          Usage:\n  \
-           vilyrd [--state-dir DIR] [--listen HOST:PORT] [--dry-run-nft] [--no-dns]\n  \
+           vilyrd [--state-dir DIR] [--listen HOST:PORT] [--firewall-backend auto|nftables|iptables] [--dry-run-nft] [--no-dns]\n  \
            vilyrd --version\n  \
            vilyrctl status [--state-dir DIR]\n  \
            vilyrctl bypass <on|off> [--state-dir DIR]\n  \
+           vilyrctl reload-firewall [--state-dir DIR]\n  \
            vilyrctl trace <domain-or-ip> [--mac MAC] [--state-dir DIR]\n  \
            vilyrctl diag [--state-dir DIR]\n  \
            vilyrctl parse <uri>"
@@ -566,12 +728,14 @@ fn print_usage() {
 }
 
 mod clap_free_args {
-    use super::DEFAULT_STATE_DIR;
+    use super::detect_default_state_dir;
     use std::path::{Path, PathBuf};
+    use vilyr_routing::FirewallBackend;
 
     pub struct DaemonOpts {
         pub state_dir: PathBuf,
         pub listen: Option<String>,
+        pub firewall_backend: Option<FirewallBackend>,
         pub dry_run_nft: bool,
         pub no_dns: bool,
     }
@@ -584,6 +748,9 @@ mod clap_free_args {
         Bypass {
             state_dir: PathBuf,
             enabled: bool,
+        },
+        ReloadFirewall {
+            state_dir: PathBuf,
         },
         Diag {
             state_dir: PathBuf,
@@ -614,7 +781,10 @@ mod clap_free_args {
             rest = &rest[1..];
         } else if !is_ctl
             && rest.first().is_some_and(|a| {
-                matches!(a.as_str(), "status" | "bypass" | "diag" | "trace" | "parse")
+                matches!(
+                    a.as_str(),
+                    "status" | "bypass" | "reload-firewall" | "diag" | "trace" | "parse"
+                )
             })
         {
             is_ctl = true;
@@ -627,8 +797,9 @@ mod clap_free_args {
             return Ok(CliCommand::Version);
         }
 
-        let mut state_dir = PathBuf::from(DEFAULT_STATE_DIR);
+        let mut state_dir = detect_default_state_dir();
         let mut listen = None;
+        let mut firewall_backend = None;
         let mut dry_run_nft = false;
         let mut no_dns = false;
         let mut mac = None;
@@ -646,6 +817,22 @@ mod clap_free_args {
                     i += 1;
                     let val = rest.get(i).ok_or("--listen requires HOST:PORT")?;
                     listen = Some(val.clone());
+                }
+                "--firewall-backend" => {
+                    i += 1;
+                    let val = rest
+                        .get(i)
+                        .ok_or("--firewall-backend requires auto|nftables|iptables")?;
+                    firewall_backend = match val.as_str() {
+                        "auto" => None,
+                        "nftables" | "nft" => Some(FirewallBackend::Nftables),
+                        "iptables" => Some(FirewallBackend::Iptables),
+                        other => {
+                            return Err(format!(
+                                "invalid --firewall-backend '{other}' (expected auto|nftables|iptables)"
+                            ))
+                        }
+                    };
                 }
                 "--mac" => {
                     i += 1;
@@ -666,6 +853,7 @@ mod clap_free_args {
             return Ok(CliCommand::Daemon(DaemonOpts {
                 state_dir,
                 listen,
+                firewall_backend,
                 dry_run_nft,
                 no_dns,
             }));
@@ -678,6 +866,7 @@ mod clap_free_args {
         match sub {
             "status" => Ok(CliCommand::Status { state_dir }),
             "diag" => Ok(CliCommand::Diag { state_dir }),
+            "reload-firewall" => Ok(CliCommand::ReloadFirewall { state_dir }),
             "bypass" => {
                 let val = positional
                     .get(1)
@@ -762,5 +951,47 @@ mod tests {
             parse_args(&ver_ctl).expect("-V"),
             CliCommand::Version
         ));
+
+        let fw_backend_args = vec![
+            "vilyrd".into(),
+            "--firewall-backend".into(),
+            "iptables".into(),
+        ];
+        match parse_args(&fw_backend_args).expect("fw backend") {
+            CliCommand::Daemon(opts) => {
+                assert_eq!(
+                    opts.firewall_backend,
+                    Some(vilyr_routing::FirewallBackend::Iptables)
+                );
+            }
+            _ => panic!("expected Daemon"),
+        }
+
+        let reload_fw_args = vec![
+            "/opt/sbin/vilyrctl".into(),
+            "reload-firewall".into(),
+            "--state-dir".into(),
+            "/opt/etc/vilyr".into(),
+        ];
+        match parse_args(&reload_fw_args).expect("reload-firewall") {
+            CliCommand::ReloadFirewall { state_dir } => {
+                assert_eq!(state_dir.to_string_lossy(), "/opt/etc/vilyr");
+            }
+            _ => panic!("expected ReloadFirewall"),
+        }
+    }
+
+    #[test]
+    fn detects_upstream_dns_on_first_run_from_proc_udp() {
+        let with_5053 =
+            "  sl  local_address rem_address   st\n   0: 0100007F:13BD 00000000:0000 07\n";
+        assert_eq!(
+            super::detect_first_run_upstream_dns_from(with_5053, ""),
+            "127.0.0.1:5053"
+        );
+        assert_eq!(
+            super::detect_first_run_upstream_dns_from("", ""),
+            "1.1.1.1:53"
+        );
     }
 }

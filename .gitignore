@@ -1,7 +1,9 @@
 # Rust / Cargo
 /backend/target/
+/backend/ui-dist/
 **/target/
 /.musl-target/
+/dist/
 
 # Frontend (Round 7C)
 /frontend/node_modules/
