@@ -85,31 +85,46 @@ export function M3Switch({ checked, disabled, label, onChange }: M3SwitchProps):
   );
 }
 
+export interface SegmentedOption<T extends string> {
+  value: T;
+  label: string;
+  dot?: boolean;
+  tone?: 'primary' | 'tertiary';
+}
+
 export function SegmentedControl<T extends string>({
   options,
   value,
   loadingValue = null,
   disabled = false,
+  size = 'md',
   onChange,
 }: {
-  options: { value: T; label: string }[];
+  options: SegmentedOption<T>[];
   value: T;
   loadingValue?: T | null;
   disabled?: boolean;
+  size?: 'sm' | 'md';
   onChange: (val: T) => void;
 }): JSX.Element {
   const locked = disabled || loadingValue != null;
   return (
-    <div className="segmented" role="group">
+    <div
+      className={`segmented ${size === 'sm' ? 'segmented-sm' : ''}`}
+      role="group"
+    >
       {options.map((opt) => {
         const isLoading = loadingValue === opt.value;
+        const isActive = opt.value === value;
+        const toneCls = opt.tone === 'tertiary' ? 'tone-tertiary' : '';
         return (
           <button
             key={opt.value}
             type="button"
             disabled={locked}
+            aria-pressed={isActive}
             aria-busy={isLoading || undefined}
-            className={`seg-btn ${opt.value === value ? 'active' : ''} ${isLoading ? 'is-loading' : ''}`}
+            className={`seg-btn ${toneCls} ${isActive ? 'active' : ''} ${isLoading ? 'is-loading' : ''}`}
             onClick={() => {
               if (!locked && opt.value !== value) {
                 onChange(opt.value);
@@ -117,6 +132,7 @@ export function SegmentedControl<T extends string>({
             }}
           >
             {isLoading && <span className="m3-spinner" aria-hidden="true" />}
+            {!isLoading && opt.dot && isActive && <span className="live-dot" aria-hidden="true" />}
             {opt.label}
           </button>
         );

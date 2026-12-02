@@ -333,6 +333,15 @@ export interface TelemetryWindowStats {
   soc_temp_mc?: number;
 }
 
+export interface TelemetryPoint {
+  cpu_pct: number;
+  softirq_pct: number;
+  mem_used_pct: number;
+  wan_rx_kbps: number;
+  wan_tx_kbps: number;
+  conntrack: number;
+}
+
 export interface TelemetrySummary {
   live: SystemTelemetry;
   sample_count: number;
@@ -341,6 +350,8 @@ export interface TelemetrySummary {
   m15: TelemetryWindowStats;
   all_avg: TelemetryWindowStats;
   peak: TelemetryWindowStats;
+  series_1m?: TelemetryPoint[];
+  series_15m?: TelemetryPoint[];
 }
 
 export interface ProxyProbeResult {

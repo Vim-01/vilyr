@@ -84,6 +84,17 @@ pub struct TelemetryWindowStats {
     pub soc_temp_mc: Option<i64>,
 }
 
+/// Compact telemetry sample point for Material 3 Expressive sparkline charts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TelemetryPoint {
+    pub cpu_pct: f32,
+    pub softirq_pct: f32,
+    pub mem_used_pct: u8,
+    pub wan_rx_kbps: u64,
+    pub wan_tx_kbps: u64,
+    pub conntrack: u64,
+}
+
 /// Multi-window telemetry summary exposed by `/api/v1/diagnostics/telemetry/summary`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetrySummary {
@@ -94,6 +105,10 @@ pub struct TelemetrySummary {
     pub m15: TelemetryWindowStats,
     pub all_avg: TelemetryWindowStats,
     pub peak: TelemetryWindowStats,
+    #[serde(default)]
+    pub series_1m: Vec<TelemetryPoint>,
+    #[serde(default)]
+    pub series_15m: Vec<TelemetryPoint>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -328,6 +343,20 @@ impl TelemetryHistory {
 
     /// Builds `TelemetrySummary` using a pre-collected `live` snapshot.
     pub fn summary_from_live(&self, live: SystemTelemetry) -> TelemetrySummary {
+        let mem_total = live.mem_total_kib;
+        let fallback_sample = TelemetrySample::from_live(&live);
+        let tail_start = self.samples.len().saturating_sub(30);
+        let series_1m = if self.samples.is_empty() {
+            vec![sample_to_point(&[fallback_sample], mem_total)]
+        } else {
+            self.samples
+                .iter()
+                .skip(tail_start)
+                .map(|s| sample_to_point(&[*s], mem_total))
+                .collect()
+        };
+        let series_15m = downsample_points(&self.samples, fallback_sample, mem_total, 45);
+
         TelemetrySummary {
             m1: avg_tail(&self.samples, 30),
             m5: avg_tail(&self.samples, 150),
@@ -336,8 +365,10 @@ impl TelemetryHistory {
             peak: self
                 .peak
                 .clone()
-                .unwrap_or_else(|| TelemetrySample::from_live(&live).into_window_stats()),
+                .unwrap_or_else(|| fallback_sample.into_window_stats()),
             sample_count: self.all_acc.count,
+            series_1m,
+            series_15m,
             live,
         }
     }
@@ -772,6 +803,66 @@ fn read_statvfs_kib(path: &Path) -> (u64, u64) {
     (avail_kib, total_kib)
 }
 
+fn sample_to_point(bucket: &[TelemetrySample], mem_total_kib: u64) -> TelemetryPoint {
+    let n = bucket.len().max(1) as u64;
+    let nf = bucket.len().max(1) as f32;
+    let total = mem_total_kib.max(1);
+    let mut cpu = 0.0f32;
+    let mut soft = 0.0f32;
+    let mut mem_used = 0u64;
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    let mut ct = 0u64;
+    for s in bucket {
+        cpu += s.cpu_usage_pct;
+        soft += s.cpu_softirq_pct;
+        mem_used = mem_used.saturating_add(s.mem_used_kib);
+        rx = rx.saturating_add(s.wan_rx_kbps);
+        tx = tx.saturating_add(s.wan_tx_kbps);
+        ct = ct.saturating_add(s.conntrack_count);
+    }
+    let avg_mem = mem_used / n;
+    let mem_used_pct = ((avg_mem.saturating_mul(100)) / total).min(100) as u8;
+    TelemetryPoint {
+        cpu_pct: cpu / nf,
+        softirq_pct: soft / nf,
+        mem_used_pct,
+        wan_rx_kbps: rx / n,
+        wan_tx_kbps: tx / n,
+        conntrack: ct / n,
+    }
+}
+
+fn downsample_points(
+    samples: &VecDeque<TelemetrySample>,
+    fallback: TelemetrySample,
+    mem_total_kib: u64,
+    max_points: usize,
+) -> Vec<TelemetryPoint> {
+    let len = samples.len();
+    if len == 0 {
+        return vec![sample_to_point(&[fallback], mem_total_kib)];
+    }
+    if len <= max_points || max_points == 0 {
+        return samples
+            .iter()
+            .map(|s| sample_to_point(&[*s], mem_total_kib))
+            .collect();
+    }
+    let flat: Vec<TelemetrySample> = samples.iter().copied().collect();
+    (0..max_points)
+        .filter_map(|i| {
+            let start = (i * len) / max_points;
+            let end = ((i + 1) * len) / max_points;
+            if start < end {
+                Some(sample_to_point(&flat[start..end], mem_total_kib))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,5 +925,9 @@ mod tests {
         assert_eq!(sum.peak.mem_available_kib, 75_000);
         assert!((sum.peak.cpu_usage_pct - 50.0).abs() < 0.1);
         assert_eq!(sum.peak.wan_rx_kbps, 80_000);
+        assert_eq!(sum.series_1m.len(), 2);
+        assert_eq!(sum.series_15m.len(), 2);
+        assert_eq!(sum.series_1m[1].wan_rx_kbps, 80_000);
+        assert!(sum.series_1m[1].mem_used_pct > 60);
     }
 }

@@ -22,6 +22,8 @@ export function NodesView(): JSX.Element {
   const nodes = nodesState.value;
   const subs = subsState.value;
   const activeId = statusState.value?.active_node_id;
+  const coreStatus = statusState.value?.supervisor.status ?? 'stopped';
+  const bypassEnabled = statusState.value?.bypass_enabled ?? false;
   const rbPending = rollbackBanner.value.pending;
 
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -353,6 +355,7 @@ export function NodesView(): JSX.Element {
       <div className="grid-2">
         {nodes.map((node) => {
           const isActive = node.id === activeId;
+          const isRunningActive = isActive && !bypassEnabled && coreStatus === 'running';
           return (
             <article
               key={node.id}
@@ -409,10 +412,18 @@ export function NodesView(): JSX.Element {
                   variant={isActive ? 'tonal' : 'filled'}
                   size="sm"
                   loading={activatingId === node.id}
-                  disabled={rbPending || activatingId !== null}
+                  disabled={rbPending || activatingId !== null || isRunningActive}
                   onClick={() => handleActivate(node.id)}
                 >
-                  <IconPlay size={14} /> {activatingId === node.id ? t('activating') : t('activate')}
+                  {activatingId === node.id ? (
+                    t('activating')
+                  ) : isRunningActive ? (
+                    `✓ ${t('activeBadge')}`
+                  ) : (
+                    <>
+                      <IconPlay size={14} /> {t('activate')}
+                    </>
+                  )}
                 </RippleButton>
                 <RippleButton
                   variant="outlined"
