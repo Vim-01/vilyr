@@ -45,6 +45,28 @@ export function DiagnosticsView(): JSX.Element {
     ? lines.filter((l) => l.toLowerCase().includes(filter.trim().toLowerCase()))
     : lines;
 
+  const handleCopyLogs = async () => {
+    const text = visibleLogs.join('\n');
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        notify('Copied');
+        return;
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (ok) notify('Copied');
+      else notify('Copy not supported by browser', true);
+    } catch {
+      notify('Copy failed', true);
+    }
+  };
+
   return (
     <div className="stack-sm">
       <section className="m3-card">
@@ -93,11 +115,7 @@ export function DiagnosticsView(): JSX.Element {
             >
               {paused ? 'Resume' : 'Pause'}
             </RippleButton>
-            <RippleButton
-              variant="text"
-              size="sm"
-              onClick={() => navigator.clipboard?.writeText(visibleLogs.join('\n')).then(() => notify('Copied'))}
-            >
+            <RippleButton variant="text" size="sm" onClick={handleCopyLogs}>
               Copy
             </RippleButton>
           </div>

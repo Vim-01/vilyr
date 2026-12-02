@@ -67,7 +67,6 @@ export function OverviewView(): JSX.Element {
     e.preventDefault();
     if (!traceQuery.trim()) return;
     try {
-      traceResult && null;
       setTraceResult(await api.traceRoute(traceQuery.trim()));
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);

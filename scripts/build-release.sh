@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${1:-host}"
 
+if [[ "$TARGET" != "host" && "$TARGET" != "aarch64-musl" ]]; then
+  echo "Usage: $0 [host|aarch64-musl]" >&2
+  exit 2
+fi
+
 echo "[1/3] Typechecking & building Material You frontend..."
 pushd "$ROOT_DIR/frontend" >/dev/null
 pnpm exec tsc --noEmit

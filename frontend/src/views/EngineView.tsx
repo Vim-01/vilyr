@@ -3,7 +3,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { api, setCsrfToken } from '../api';
 import { IconDownload, IconRefresh } from '../components/Icons';
 import { M3Switch, RippleButton, SegmentedControl } from '../components/M3Controls';
-import { currentLang, setLanguage, t } from '../i18n';
+import { currentLang, seedLabel, setLanguage, t } from '../i18n';
 import {
   applyRollbackUpdate,
   applyThemePreference,
@@ -235,6 +235,7 @@ export function EngineView(): JSX.Element {
                 <input
                   className="m3-input"
                   type="number"
+                  min={1}
                   value={tuningDraft.go_mem_limit_mib}
                   onInput={(e) =>
                     setTuningDraft({ ...tuningDraft, go_mem_limit_mib: Number((e.target as HTMLInputElement).value) })
@@ -246,6 +247,7 @@ export function EngineView(): JSX.Element {
                 <input
                   className="m3-input"
                   type="number"
+                  min={1}
                   value={tuningDraft.go_gc_percent}
                   onInput={(e) =>
                     setTuningDraft({ ...tuningDraft, go_gc_percent: Number((e.target as HTMLInputElement).value) })
@@ -257,6 +259,7 @@ export function EngineView(): JSX.Element {
                 <input
                   className="m3-input"
                   type="number"
+                  min={1}
                   value={tuningDraft.buffer_size_kib}
                   onInput={(e) =>
                     setTuningDraft({ ...tuningDraft, buffer_size_kib: Number((e.target as HTMLInputElement).value) })
@@ -321,7 +324,9 @@ export function EngineView(): JSX.Element {
                 <button
                   key={p.id}
                   type="button"
-                  title={p.id}
+                  title={seedLabel(p.id)}
+                  aria-label={seedLabel(p.id)}
+                  aria-pressed={themeSeed.value === p.id}
                   className={`swatch ${themeSeed.value === p.id ? 'active' : ''}`}
                   style={{ background: p.swatch }}
                   onClick={() => handleThemeChange(p.id, themeMode.value)}
@@ -390,13 +395,14 @@ export function EngineView(): JSX.Element {
             ))}
           </div>
         )}
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          <input
-            className="m3-input mono"
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'flex-start' }}>
+          <textarea
+            rows={3}
+            className="m3-textarea mono"
             style={{ flex: '1 1 260px' }}
-            placeholder='{"schema_version":1,...}'
+            placeholder='{"schema_version": 1, ...}'
             value={importText}
-            onInput={(e) => setImportText((e.target as HTMLInputElement).value)}
+            onInput={(e) => setImportText((e.target as HTMLTextAreaElement).value)}
           />
           <RippleButton variant="tonal" size="sm" disabled={busy || !importText.trim()} onClick={handleImport}>
             {t('importConfig')}

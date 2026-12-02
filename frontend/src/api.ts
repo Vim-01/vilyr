@@ -47,12 +47,13 @@ export class ApiError extends Error {
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
-  const hasJsonBody = method !== 'GET' && method !== 'HEAD';
+  const isMutating = method !== 'GET' && method !== 'HEAD';
+  const hasJsonBody = method === 'POST' || method === 'PUT' || method === 'PATCH';
+  if (isMutating && csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
   if (hasJsonBody) {
     headers['Content-Type'] = 'application/json';
-    if (csrfToken) {
-      headers['X-CSRF-Token'] = csrfToken;
-    }
   }
 
   const res = await fetch(`/api/v1${path}`, {
@@ -137,6 +138,9 @@ export const api = {
     request<{ restored: string }>('POST', `/system/snapshots/${encodeURIComponent(id)}/restore`, {}),
   exportConfig: async () => {
     const res = await fetch('/api/v1/system/export', { credentials: 'same-origin' });
+    if (res.status === 401 && onUnauthorized) {
+      onUnauthorized();
+    }
     if (!res.ok) throw new ApiError(res.status, `Export failed (${res.status})`);
     return res.text();
   },
@@ -151,7 +155,7 @@ export const api = {
 };
 
 export interface SseHandlers {
-  onStatus: (ev: { bypass_enabled: boolean; active_node_id?: string; core_status: string }) => void;
+  onStatus: (ev: { bypass_enabled: boolean; active_node_id?: string | null; core_status: string }) => void;
   onRollback: (ev: RollbackStatusView) => void;
   onLog: (ev: { line: string }) => void;
   onTelemetry: (ev: {

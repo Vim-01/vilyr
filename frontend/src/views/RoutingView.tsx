@@ -185,77 +185,95 @@ export function RoutingView(): JSX.Element {
         </form>
 
         {(routing?.custom_rules.length ?? 0) > 0 && (
-          <table className="m3-table">
-            <thead>
-              <tr>
-                <th>Kind</th>
-                <th>Pattern</th>
-                <th>Action</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {routing?.custom_rules.map((r) => (
-                <tr key={r.id}>
-                  <td>{r.kind}</td>
-                  <td className="mono">{r.pattern}</td>
-                  <td>
-                    <span className={`chip ${r.action === 'proxy' ? 'chip-primary' : r.action === 'block' ? 'chip-error' : 'chip-success'}`}>
-                      {r.action}
-                    </span>
-                  </td>
-                  <td>
-                    <RippleButton
-                      variant="danger"
-                      size="sm"
-                      onClick={() => api.deleteCustomRule(r.id).then(refreshAll).catch((e) => notify(String(e), true))}
-                    >
-                      <IconTrash size={14} />
-                    </RippleButton>
-                  </td>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="m3-table">
+              <thead>
+                <tr>
+                  <th>Kind</th>
+                  <th>Pattern</th>
+                  <th>Action</th>
+                  <th />
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-      </section>
-
-      {/* LAN Devices */}
-      <section className="m3-card">
-        <div className="card-header">
-          <h3 className="card-title">{t('lanDevices')}</h3>
-          <span className="chip">{devices.length}</span>
-        </div>
-        {devices.length === 0 ? (
-          <div className="muted">No DHCP/ARP LAN devices discovered yet.</div>
-        ) : (
-          <div className="stack-sm" style={{ gap: '10px' }}>
-            {devices.map((dev) => {
-              const mode = routing?.devices[dev.mac.toLowerCase()]?.mode ?? 'default';
-              return (
-                <div key={dev.mac} className="row-between">
-                  <div>
-                    <strong>{dev.hostname ?? dev.ip}</strong>{' '}
-                    <span className="mono muted">
-                      {dev.ip} · {dev.mac}
-                    </span>
-                    {dev.online && <span className="chip chip-success" style={{ marginLeft: '6px' }}>online</span>}
-                  </div>
-                  <SegmentedControl<DeviceMode>
-                    value={mode}
-                    options={[
-                      { value: 'default', label: t('deviceDefault') },
-                      { value: 'proxy_all', label: t('deviceProxy') },
-                      { value: 'direct_all', label: t('deviceDirect') },
-                    ]}
-                    onChange={(next) => setDevicePolicy(dev.mac, next, dev.hostname, dev.ip)}
-                  />
-                </div>
-              );
-            })}
+              </thead>
+              <tbody>
+                {routing?.custom_rules.map((r) => (
+                  <tr key={r.id}>
+                    <td>{r.kind}</td>
+                    <td className="mono">{r.pattern}</td>
+                    <td>
+                      <span className={`chip ${r.action === 'proxy' ? 'chip-primary' : r.action === 'block' ? 'chip-error' : 'chip-success'}`}>
+                        {r.action}
+                      </span>
+                    </td>
+                    <td>
+                      <RippleButton
+                        variant="danger"
+                        size="sm"
+                        onClick={() => api.deleteCustomRule(r.id).then(refreshAll).catch((e) => notify(String(e), true))}
+                      >
+                        <IconTrash size={14} />
+                      </RippleButton>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </section>
+
+      {/* LAN Devices (merge live discovered + offline saved policy MACs) */}
+      {(() => {
+        const mergedDevices = [...devices];
+        const knownMacs = new Set(devices.map((d) => d.mac.toLowerCase()));
+        for (const saved of Object.values(routing?.devices ?? {})) {
+          if (!knownMacs.has(saved.mac.toLowerCase())) {
+            mergedDevices.push({
+              mac: saved.mac,
+              ip: saved.ip ?? 'offline',
+              hostname: saved.name,
+              online: false,
+            });
+          }
+        }
+        return (
+          <section className="m3-card">
+            <div className="card-header">
+              <h3 className="card-title">{t('lanDevices')}</h3>
+              <span className="chip">{mergedDevices.length}</span>
+            </div>
+            {mergedDevices.length === 0 ? (
+              <div className="muted">No DHCP/ARP LAN devices discovered yet.</div>
+            ) : (
+              <div className="stack-sm" style={{ gap: '10px' }}>
+                {mergedDevices.map((dev) => {
+                  const mode = routing?.devices[dev.mac.toLowerCase()]?.mode ?? 'default';
+                  return (
+                    <div key={dev.mac} className="row-between">
+                      <div>
+                        <strong>{dev.hostname ?? dev.ip}</strong>{' '}
+                        <span className="mono muted">
+                          {dev.ip} · {dev.mac}
+                        </span>
+                        {dev.online && <span className="chip chip-success" style={{ marginLeft: '6px' }}>online</span>}
+                      </div>
+                      <SegmentedControl<DeviceMode>
+                        value={mode}
+                        options={[
+                          { value: 'default', label: t('deviceDefault') },
+                          { value: 'proxy_all', label: t('deviceProxy') },
+                          { value: 'direct_all', label: t('deviceDirect') },
+                        ]}
+                        onChange={(next) => setDevicePolicy(dev.mac, next, dev.hostname, dev.ip === 'offline' ? undefined : dev.ip)}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })()}
     </div>
   );
 }

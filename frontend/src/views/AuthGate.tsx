@@ -2,8 +2,17 @@ import type { JSX } from 'preact';
 import { useState } from 'preact/hooks';
 import { api, setCsrfToken } from '../api';
 import { RippleButton, SegmentedControl } from '../components/M3Controls';
-import { currentLang, setLanguage, t } from '../i18n';
-import { applyThemePreference, notify, refreshAll, sessionState, startRealtime, themeSeed } from '../store';
+import { currentLang, seedLabel, setLanguage, t } from '../i18n';
+import {
+  applyThemePreference,
+  notify,
+  refreshAll,
+  sessionState,
+  startRealtime,
+  syncAccessPreference,
+  themeMode,
+  themeSeed,
+} from '../store';
 import { SEED_PRESETS } from '../theme/m3Theme';
 import type { Language, ThemeSeed } from '../types';
 
@@ -35,6 +44,18 @@ export function AuthGate({ initialized }: { initialized: boolean }): JSX.Element
         : await api.setup(username.trim(), password);
       setCsrfToken(sess.csrf_token);
       sessionState.value = sess;
+      if (!initialized) {
+        // Persist user's initial setup language & palette before refreshAll hydrates state
+        await api
+          .updateAccess({
+            listen_addr: '0.0.0.0:18443',
+            lan_cidr: '192.168.0.0/16',
+            ui_language: currentLang.value,
+            theme_seed: themeSeed.value,
+            theme_mode: themeMode.value,
+          })
+          .catch(() => syncAccessPreference({}));
+      }
       await refreshAll();
       startRealtime();
     } catch (err) {
@@ -131,10 +152,12 @@ export function AuthGate({ initialized }: { initialized: boolean }): JSX.Element
                 <button
                   key={p.id}
                   type="button"
-                  title={p.id}
+                  title={seedLabel(p.id)}
+                  aria-label={seedLabel(p.id)}
+                  aria-pressed={themeSeed.value === p.id}
                   className={`swatch ${themeSeed.value === p.id ? 'active' : ''}`}
                   style={{ background: p.swatch }}
-                  onClick={() => applyThemePreference(p.id as ThemeSeed, 'auto')}
+                  onClick={() => applyThemePreference(p.id as ThemeSeed, themeMode.value)}
                 />
               ))}
             </div>

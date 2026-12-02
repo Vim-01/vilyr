@@ -81,7 +81,7 @@ export function NodesView(): JSX.Element {
     setMSecret(node.secret);
     setMTransport(node.transport);
     setMXhttpMode(node.xhttp_mode ?? 'auto');
-    setMPath(node.path ?? '/');
+    setMPath(node.path ?? '');
     setMHost(node.host ?? '');
     setMMaxPost(node.xhttp_extra?.scMaxEachPostBytes ? String(node.xhttp_extra.scMaxEachPostBytes) : '');
     setMSec(node.tls.security);
@@ -127,15 +127,20 @@ export function NodesView(): JSX.Element {
     setBusy(true);
     try {
       const maxPostNum = mMaxPost.trim() ? Number(mMaxPost) : undefined;
-      const existingExtra = editNode?.xhttp_extra;
-      const nextExtra =
+      const mergedExtra =
         mProto === 'vless' && mTransport === 'xhttp'
           ? {
-              ...(existingExtra ?? {}),
-              scMaxEachPostBytes: maxPostNum,
+              ...(editNode?.xhttp_extra ?? {}),
+              ...(maxPostNum !== undefined ? { scMaxEachPostBytes: maxPostNum } : {}),
             }
           : undefined;
+      if (mergedExtra && maxPostNum === undefined) {
+        delete mergedExtra.scMaxEachPostBytes;
+      }
+      const nextExtra =
+        mergedExtra && Object.keys(mergedExtra).length > 0 ? mergedExtra : undefined;
 
+      const effectiveSec = mProto === 'hysteria2' ? 'tls' : mSec;
       const payload: NodeConfig = {
         id: editNode?.id ?? '',
         name: mName.trim(),
@@ -149,13 +154,13 @@ export function NodesView(): JSX.Element {
         host: mHost.trim() || undefined,
         xhttp_extra: nextExtra,
         tls: {
-          security: mProto === 'hysteria2' ? 'tls' : mSec,
+          ...(editNode?.tls ?? {}),
+          security: effectiveSec,
           sni: mSni.trim(),
           fingerprint: mFp.trim() || 'chrome',
           alpn: editNode?.tls.alpn ?? [],
-          public_key: mPbk.trim() || undefined,
-          // Preserve __UNCHANGED__ ONLY if previously set; omit if empty so empty optionals don't fail validation
-          short_id: mSid.trim() || undefined,
+          public_key: effectiveSec === 'reality' ? mPbk.trim() || undefined : undefined,
+          short_id: effectiveSec === 'reality' ? mSid.trim() || undefined : undefined,
           allow_insecure: editNode?.tls.allow_insecure ?? false,
         },
         hy2_obfs: editNode?.hy2_obfs,
@@ -163,6 +168,9 @@ export function NodesView(): JSX.Element {
         hy2_up_mbps: editNode?.hy2_up_mbps,
         hy2_down_mbps: editNode?.hy2_down_mbps,
         subscription_id: editNode?.subscription_id,
+        latency_ms: editNode?.latency_ms,
+        last_probe_ok: editNode?.last_probe_ok,
+        last_probe_error: editNode?.last_probe_error,
         guardrail_warnings: [],
       };
 
@@ -514,7 +522,7 @@ export function NodesView(): JSX.Element {
                 </div>
                 <div className="field">
                   <label>scMaxEachPostBytes</label>
-                  <input className="m3-input" type="number" value={mMaxPost} onInput={(e) => setMMaxPost((e.target as HTMLInputElement).value)} />
+                  <input className="m3-input" type="number" min={1} value={mMaxPost} onInput={(e) => setMMaxPost((e.target as HTMLInputElement).value)} />
                 </div>
               </div>
             )}

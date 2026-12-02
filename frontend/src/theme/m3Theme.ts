@@ -91,16 +91,26 @@ export function probeSystemAccent(): { hue: number; chroma: number; detected: bo
 }
 
 export function loadSavedTheme(): { seed: ThemeSeed; mode: ThemeMode } {
-  const rawSeed = localStorage.getItem(LS_SEED) as ThemeSeed | null;
-  const rawMode = localStorage.getItem(LS_MODE) as ThemeMode | null;
-  const seed = SEED_PRESETS.some((p) => p.id === rawSeed) ? (rawSeed as ThemeSeed) : 'system';
-  const mode: ThemeMode = rawMode === 'light' || rawMode === 'dark' || rawMode === 'auto' ? rawMode : 'auto';
-  return { seed, mode };
+  try {
+    const rawSeed = typeof localStorage !== 'undefined' ? (localStorage.getItem(LS_SEED) as ThemeSeed | null) : null;
+    const rawMode = typeof localStorage !== 'undefined' ? (localStorage.getItem(LS_MODE) as ThemeMode | null) : null;
+    const seed = SEED_PRESETS.some((p) => p.id === rawSeed) ? (rawSeed as ThemeSeed) : 'system';
+    const mode: ThemeMode = rawMode === 'light' || rawMode === 'dark' || rawMode === 'auto' ? rawMode : 'auto';
+    return { seed, mode };
+  } catch {
+    return { seed: 'system', mode: 'auto' };
+  }
 }
 
 export function saveThemeLocal(seed: ThemeSeed, mode: ThemeMode): void {
-  localStorage.setItem(LS_SEED, seed);
-  localStorage.setItem(LS_MODE, mode);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LS_SEED, seed);
+      localStorage.setItem(LS_MODE, mode);
+    }
+  } catch {
+    /* ignore storage quota/privacy restrictions */
+  }
 }
 
 export function applyMaterialYouTheme(seed: ThemeSeed, mode: ThemeMode): {

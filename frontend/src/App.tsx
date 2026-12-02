@@ -9,7 +9,7 @@ import {
   IconServer,
   IconShield,
 } from './components/Icons';
-import { RollbackBanner, SegmentedControl, ToastStack } from './components/M3Controls';
+import { RollbackBanner, RippleButton, SegmentedControl, ToastStack } from './components/M3Controls';
 import { currentLang, setLanguage, t } from './i18n';
 import {
   activeTab,
@@ -117,6 +117,15 @@ export function App(): JSX.Element {
                 void syncAccessPreference({ ui_language: lang });
               }}
             />
+            <RippleButton
+              variant="text"
+              size="sm"
+              className="mobile-only-logout"
+              onClick={handleLogout}
+              title={t('logout')}
+            >
+              <IconLogout size={18} />
+            </RippleButton>
           </div>
         </header>
 

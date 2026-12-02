@@ -4,16 +4,24 @@ import type { Language } from './types';
 const LS_LANG = 'shunt.lang';
 
 const initialLang = (): Language => {
-  const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(LS_LANG) : null;
-  return saved === 'en' ? 'en' : 'ru';
+  try {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(LS_LANG) : null;
+    return saved === 'en' ? 'en' : 'ru';
+  } catch {
+    return 'ru';
+  }
 };
 
 export const currentLang = signal<Language>(initialLang());
 
 export function setLanguage(lang: Language): void {
   currentLang.value = lang;
-  if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(LS_LANG, lang);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(LS_LANG, lang);
+    }
+  } catch {
+    /* ignore */
   }
   if (typeof document !== 'undefined') {
     document.documentElement.lang = lang;
@@ -270,4 +278,17 @@ export type DictKey = keyof typeof dict.ru;
 export function t(key: DictKey): string {
   const table = currentLang.value === 'en' ? dict.en : dict.ru;
   return table[key];
+}
+
+export function seedLabel(id: string): string {
+  const map: Record<string, DictKey> = {
+    system: 'seedSystem',
+    ocean: 'seedOcean',
+    indigo: 'seedIndigo',
+    sage: 'seedSage',
+    terracotta: 'seedTerracotta',
+    iris: 'seedIris',
+    amber: 'seedAmber',
+  };
+  return map[id] ? t(map[id]) : id;
 }

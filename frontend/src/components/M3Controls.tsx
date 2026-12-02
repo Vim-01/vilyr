@@ -136,7 +136,7 @@ export function ModalSheet({
       <div className="modal-sheet" role="dialog" aria-modal="true" aria-label={title}>
         <div className="card-header">
           <h3 className="card-title">{title}</h3>
-          <RippleButton variant="text" size="sm" onClick={onClose}>
+          <RippleButton variant="text" size="sm" onClick={onClose} title="Close">
             ✕
           </RippleButton>
         </div>

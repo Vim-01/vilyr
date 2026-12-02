@@ -5,11 +5,6 @@
   --md-h3: 331;
 
   --md-spring: cubic-bezier(0.2, 0, 0, 1);
-  --md-spring: linear(
-    0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%,
-    1.017, 1.077, 1.107, 1.118 24.4%, 1.114 27%, 1.096, 1.044 37%,
-    1.008 44%, 0.992 50%, 0.993 56%, 1.002 68%, 1
-  );
   --md-ease: cubic-bezier(0.2, 0, 0, 1);
 
   --md-shape-sm: 12px;
@@ -21,6 +16,16 @@
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Inter, sans-serif;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
+}
+
+@supports (animation-timing-function: linear(0, 1)) {
+  :root {
+    --md-spring: linear(
+      0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%,
+      1.017, 1.077, 1.107, 1.118 24.4%, 1.114 27%, 1.096, 1.044 37%,
+      1.008 44%, 0.992 50%, 0.993 56%, 1.002 68%, 1
+    );
+  }
 }
 
 :root[data-theme='light'],
@@ -285,7 +290,14 @@ textarea {
   display: none;
 }
 
+.mobile-only-logout {
+  display: none;
+}
+
 @media (max-width: 767px) {
+  .mobile-only-logout {
+    display: inline-flex;
+  }
   .nav-rail {
     display: none;
   }
@@ -313,13 +325,13 @@ textarea {
 /* Bento Cards & Grids */
 .grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 16px;
 }
 
 .grid-3 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: 14px;
 }
 
@@ -517,7 +529,7 @@ textarea {
 .segmented {
   display: inline-flex;
   flex-wrap: wrap;
-  border-radius: var(--md-shape-full);
+  border-radius: var(--md-shape-md);
   border: 1px solid var(--md-outline);
   overflow: hidden;
   background: var(--md-surface-low);
@@ -646,7 +658,7 @@ textarea {
   position: sticky;
   top: 62px;
   z-index: 25;
-  margin: 12px auto 0;
+  margin: 12px 16px 0;
   max-width: 1132px;
   border-radius: var(--md-shape-lg);
   background: var(--md-warning-container);

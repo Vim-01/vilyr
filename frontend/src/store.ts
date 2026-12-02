@@ -1,7 +1,7 @@
 import { signal } from '@preact/signals';
 import { api, connectSse, setCsrfToken, setUnauthorizedHandler } from './api';
 import { setLanguage } from './i18n';
-import { applyMaterialYouTheme, loadSavedTheme, saveThemeLocal } from './theme/m3Theme';
+import { applyMaterialYouTheme, loadSavedTheme, saveThemeLocal, SEED_PRESETS } from './theme/m3Theme';
 import type {
   AccessSettings,
   AppTab,
@@ -127,18 +127,22 @@ export function startRealtime(): void {
   disconnectRealtime();
   stopSse = connectSse({
     onStatus: (ev) => {
+      const nextId = ev.active_node_id ?? undefined;
+      const prevId = statusState.value?.active_node_id;
       if (statusState.value) {
+        const resolvedNode = nextId ? nodesState.value.find((n) => n.id === nextId) : undefined;
         statusState.value = {
           ...statusState.value,
           bypass_enabled: ev.bypass_enabled,
-          active_node_id: ev.active_node_id,
+          active_node_id: nextId,
+          active_node: resolvedNode,
           supervisor: {
             ...statusState.value.supervisor,
             status: ev.core_status as CoreStatus,
           },
         };
       }
-      if (ev.core_status === 'safe_mode') {
+      if (ev.core_status === 'safe_mode' || nextId !== prevId) {
         void refreshAll();
       }
     },
@@ -192,10 +196,15 @@ export async function refreshAll(): Promise<void> {
   if (st.access.ui_language === 'ru' || st.access.ui_language === 'en') {
     setLanguage(st.access.ui_language as Language);
   }
-  const s = st.access.theme_seed as ThemeSeed;
-  const m = st.access.theme_mode as ThemeMode;
-  if (s && m) {
-    applyThemePreference(s, m);
+  const sValid = SEED_PRESETS.some((p) => p.id === st.access.theme_seed)
+    ? (st.access.theme_seed as ThemeSeed)
+    : null;
+  const mValid =
+    st.access.theme_mode === 'auto' || st.access.theme_mode === 'light' || st.access.theme_mode === 'dark'
+      ? (st.access.theme_mode as ThemeMode)
+      : null;
+  if (sValid && mValid && (sValid !== themeSeed.value || mValid !== themeMode.value)) {
+    applyThemePreference(sValid, mValid);
   }
 }
 
