@@ -945,7 +945,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vilyr-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64",
  "bytes",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "vilyr-routing"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "serde",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "vilyr-web"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "argon2",
  "axum",
@@ -1002,7 +1002,7 @@ dependencies = [
 
 [[package]]
 name = "vilyrd"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "libc",

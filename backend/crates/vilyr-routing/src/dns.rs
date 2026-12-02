@@ -1,6 +1,6 @@
 use crate::cidr::{is_bogon_or_lan, CidrSet};
 use crate::error::RoutingError;
-use crate::nft::{is_valid_mac, render_add_proxy_ips_script, NftDriver};
+use crate::nft::{is_valid_mac, NftDriver};
 use crate::trie::{normalize_domain, DomainTrie};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{watch, Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock, Semaphore};
 use tracing::warn;
 use vilyr_core::{AppConfig, DeviceMode, DeviceRule, RoutingPreset, RuleAction, RuleKind};
 
@@ -752,6 +752,114 @@ async fn bind_tcp_dual_stack(bind_addr: SocketAddr) -> Result<TcpListener, std::
     TcpListener::bind(bind_addr).await
 }
 
+const BATCHER_CHANNEL_CAP: usize = 128;
+const BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(2);
+const BATCH_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct BatchItem {
+    ips: Vec<IpAddr>,
+    ttl: u32,
+    done: oneshot::Sender<Result<(), String>>,
+}
+
+/// Coalesces concurrent DNS answer IP insertions into minimal batched `add_proxy_ips` calls.
+#[derive(Clone)]
+pub struct ProxyIpBatcher {
+    tx: mpsc::Sender<BatchItem>,
+}
+
+impl ProxyIpBatcher {
+    fn spawn(
+        nft: Arc<dyn NftDriver>,
+        cache: Arc<DnsIpCache>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::channel::<BatchItem>(BATCHER_CHANNEL_CAP);
+        tokio::spawn(async move {
+            loop {
+                let first = tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    item = rx.recv() => match item {
+                        Some(it) => it,
+                        None => break,
+                    }
+                };
+                tokio::time::sleep(BATCH_COALESCE_WINDOW).await;
+                let mut batch = vec![first];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                process_ip_batch(batch, &nft, &cache).await;
+            }
+        });
+        Self { tx }
+    }
+
+    async fn submit(&self, ips: Vec<IpAddr>, ttl: u32) -> Result<(), String> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let item = BatchItem {
+            ips,
+            ttl,
+            done: done_tx,
+        };
+        tokio::time::timeout(BATCH_WAIT_TIMEOUT, self.tx.send(item))
+            .await
+            .map_err(|_| "DNS IP batcher queue timeout".to_string())?
+            .map_err(|_| "DNS IP batcher shut down".to_string())?;
+        tokio::time::timeout(BATCH_WAIT_TIMEOUT, done_rx)
+            .await
+            .map_err(|_| "DNS IP batcher commit timeout".to_string())?
+            .map_err(|_| "DNS IP batcher dropped waiter".to_string())?
+    }
+}
+
+async fn process_ip_batch(
+    batch: Vec<BatchItem>,
+    nft: &Arc<dyn NftDriver>,
+    cache: &Arc<DnsIpCache>,
+) {
+    let mut unique_ips = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut max_ttl = 0u32;
+
+    for item in &batch {
+        max_ttl = max_ttl.max(item.ttl);
+        for &ip in &item.ips {
+            if seen.insert(ip) {
+                unique_ips.push(ip);
+            }
+        }
+    }
+
+    let uncached = cache.unseen(&unique_ips).await;
+    let res: Result<(), String> = if uncached.is_empty() {
+        Ok(())
+    } else {
+        let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) =
+            uncached.iter().copied().partition(IpAddr::is_ipv4);
+        match nft.add_proxy_ips(&v4, &v6, max_ttl).await {
+            Ok(()) => {
+                cache.mark_inserted(&uncached, max_ttl).await;
+                Ok(())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                warn!("nft add_proxy_ips failed (still replying to DNS): {msg}");
+                Err(msg)
+            }
+        }
+    };
+
+    for item in batch {
+        let _ = item.done.send(res.clone());
+    }
+}
+
 /// Starts RFC 1035 UDP + TCP DNS listeners (dual-stack on `[::]`) that populate nftables proxy sets before replying.
 pub async fn start_dns_forwarder(
     bind_addr: SocketAddr,
@@ -768,6 +876,11 @@ pub async fn start_dns_forwarder(
 
     let (shutdown_tx, mut udp_shutdown) = watch::channel(false);
     let mut tcp_shutdown = shutdown_tx.subscribe();
+    let batcher = ProxyIpBatcher::spawn(
+        Arc::clone(&nft),
+        Arc::clone(&cache),
+        shutdown_tx.subscribe(),
+    );
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DNS));
 
     // UDP task
@@ -776,6 +889,7 @@ pub async fn start_dns_forwarder(
         let routing = Arc::clone(&routing);
         let nft = Arc::clone(&nft);
         let cache = Arc::clone(&cache);
+        let batcher = batcher.clone();
         let sem = Arc::clone(&semaphore);
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DNS_PACKET];
@@ -796,9 +910,10 @@ pub async fn start_dns_forwarder(
                             let routing_c = Arc::clone(&routing);
                             let nft_c = Arc::clone(&nft);
                             let cache_c = Arc::clone(&cache);
+                            let batcher_c = batcher.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                if let Ok(reply) = handle_dns_packet(&req, &routing_c, &nft_c, &cache_c).await {
+                                if let Ok(reply) = handle_dns_packet(&req, &routing_c, &nft_c, &cache_c, Some(&batcher_c)).await {
                                     let _ = sock_c.send_to(&reply, peer).await;
                                 }
                             });
@@ -814,6 +929,7 @@ pub async fn start_dns_forwarder(
         let routing = Arc::clone(&routing);
         let nft = Arc::clone(&nft);
         let cache = Arc::clone(&cache);
+        let batcher = batcher.clone();
         let sem = Arc::clone(&semaphore);
         tokio::spawn(async move {
             loop {
@@ -831,6 +947,7 @@ pub async fn start_dns_forwarder(
                             let routing_c = Arc::clone(&routing);
                             let nft_c = Arc::clone(&nft);
                             let cache_c = Arc::clone(&cache);
+                            let batcher_c = batcher.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let mut len_buf = [0u8; 2];
@@ -849,7 +966,7 @@ pub async fn start_dns_forwarder(
                                     Ok(Ok(_)) => {}
                                     _ => return,
                                 }
-                                if let Ok(reply) = handle_dns_packet(&pkt, &routing_c, &nft_c, &cache_c).await {
+                                if let Ok(reply) = handle_dns_packet(&pkt, &routing_c, &nft_c, &cache_c, Some(&batcher_c)).await {
                                     if let Ok(len16) = u16::try_from(reply.len()) {
                                         let _ = stream.write_all(&len16.to_be_bytes()).await;
                                         let _ = stream.write_all(&reply).await;
@@ -893,6 +1010,7 @@ async fn handle_dns_packet(
     routing: &Arc<RwLock<Arc<RoutingState>>>,
     nft: &Arc<dyn NftDriver>,
     cache: &Arc<DnsIpCache>,
+    batcher: Option<&ProxyIpBatcher>,
 ) -> Result<Vec<u8>, RoutingError> {
     let question = parse_dns_question(req)?;
 
@@ -924,10 +1042,12 @@ async fn handle_dns_packet(
         if !matched_ips.is_empty() {
             let uncached = cache.unseen(&matched_ips).await;
             if !uncached.is_empty() {
-                let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) =
-                    uncached.iter().copied().partition(IpAddr::is_ipv4);
-                if let Some(script) = render_add_proxy_ips_script(&v4, &v6, ttl) {
-                    match nft.apply_script(&script).await {
+                if let Some(batch) = batcher {
+                    let _ = batch.submit(uncached, ttl).await;
+                } else {
+                    let (v4, v6): (Vec<IpAddr>, Vec<IpAddr>) =
+                        uncached.iter().copied().partition(IpAddr::is_ipv4);
+                    match nft.add_proxy_ips(&v4, &v6, ttl).await {
                         Ok(()) => cache.mark_inserted(&uncached, ttl).await,
                         Err(e) => warn!("nft add element failed (still replying to DNS): {e}"),
                     }
@@ -1217,11 +1337,116 @@ mod tests {
             "mask-h2.icloud.com",
         ] {
             let query = build_query(0x4242, domain, 1);
-            let reply = handle_dns_packet(&query, &routing, &nft, &cache)
+            let reply = handle_dns_packet(&query, &routing, &nft, &cache, None)
                 .await
                 .expect("nxdomain reply");
             assert!(reply.len() >= 12);
             assert_eq!(reply[3] & 0x0f, 3, "expected NXDOMAIN for {domain}");
         }
+    }
+
+    struct DelayedCountingNftDriver {
+        calls: std::sync::atomic::AtomicUsize,
+        inserted: Mutex<Vec<IpAddr>>,
+    }
+
+    impl crate::nft::NftDriver for DelayedCountingNftDriver {
+        fn check_syntax<'a>(&'a self, _script: &'a str) -> crate::nft::NftFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn apply_script<'a>(&'a self, _script: &'a str) -> crate::nft::NftFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn add_proxy_ips<'a>(
+            &'a self,
+            v4: &'a [IpAddr],
+            v6: &'a [IpAddr],
+            _ttl_secs: u32,
+        ) -> crate::nft::NftFuture<'a, ()> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let mut ins = self.inserted.lock().await;
+                ins.extend_from_slice(v4);
+                ins.extend_from_slice(v6);
+                Ok(())
+            })
+        }
+
+        fn configure_tproxy_policy_routing<'a>(
+            &'a self,
+            _enable: bool,
+        ) -> crate::nft::NftFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn teardown<'a>(&'a self) -> crate::nft::NftFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesces_concurrent_dns_ip_updates() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind upstream");
+        let upstream_addr = upstream.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let mut idx = 0u8;
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                idx = idx.wrapping_add(1);
+                let reply = build_a_reply(&buf[..n], Ipv4Addr::new(198, 51, 100, 10 + idx), 120);
+                let _ = upstream.send_to(&reply, peer).await;
+            }
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.tuning.upstream_dns = upstream_addr.to_string();
+        cfg.tuning.upstream_dns_fallback = String::new();
+        let routing = Arc::new(RwLock::new(Arc::new(
+            RoutingState::from_config(&cfg, "youtube.com\n", "").expect("state"),
+        )));
+        let nft_counting = Arc::new(DelayedCountingNftDriver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            inserted: Mutex::new(Vec::new()),
+        });
+        let nft_dyn: Arc<dyn NftDriver> = nft_counting.clone();
+        let cache = Arc::new(DnsIpCache::new());
+
+        let fwd = start_dns_forwarder(
+            "127.0.0.1:0".parse().expect("addr"),
+            routing,
+            nft_dyn,
+            cache,
+        )
+        .await
+        .expect("start dns");
+
+        let mut handles = Vec::new();
+        for i in 0..20u16 {
+            let addr = fwd.udp_addr;
+            handles.push(tokio::spawn(async move {
+                let c = UdpSocket::bind("127.0.0.1:0").await.expect("client");
+                let q = build_query(0x2000 + i, &format!("s{i}.youtube.com"), 1);
+                c.send_to(&q, addr).await.expect("send");
+                let mut resp = [0u8; 512];
+                let (n, _) = c.recv_from(&mut resp).await.expect("recv");
+                assert!(n >= 12);
+                assert_eq!(resp[3] & 0x0f, 0);
+            }));
+        }
+        for h in handles {
+            h.await.expect("join client");
+        }
+
+        let total_calls = nft_counting.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let inserted_count = nft_counting.inserted.lock().await.len();
+        assert_eq!(inserted_count, 20);
+        assert!(
+            total_calls <= 4,
+            "expected coalesced batches (<= 4 calls), got {total_calls}"
+        );
+        fwd.shutdown();
     }
 }

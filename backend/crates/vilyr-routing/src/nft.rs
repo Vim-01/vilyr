@@ -3,7 +3,7 @@ use crate::error::RoutingError;
 use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -343,6 +343,7 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
             "    chain dns_prerouting {\n        type nat hook prerouting priority dstnat - 10; policy accept;\n",
         );
         out.push_str("        meta mark 0xff return\n");
+        out.push_str("        iifname \"lo\" return\n");
         out.push_str("        ip daddr 127.0.0.0/8 return\n");
         out.push_str("        ip6 daddr ::1/128 return\n");
         out.push_str("        ether saddr @bypass_macs return\n");
@@ -364,10 +365,13 @@ pub fn render_vilyr_ruleset(params: &NftRenderParams) -> Result<String, RoutingE
         "    chain prerouting {{\n        type {chain_type} hook prerouting priority {hook_priority}; policy accept;\n"
     ));
     out.push_str("        meta mark 0xff return\n");
+    out.push_str("        iifname \"lo\" return\n");
     if use_tproxy && params.dns_intercept {
         // Let port 53 traffic fall through from mangle (-150) to dns_prerouting (dstnat - 10)
         out.push_str("        meta l4proto { tcp, udp } th dport 53 return\n");
     }
+    // Never proxy router-terminated traffic (Web UI, SSH, WAN return flows matching router IP)
+    out.push_str("        fib daddr type { local, broadcast, multicast } return\n");
     out.push_str("        ip daddr @vps_endpoints_v4 return\n");
     out.push_str("        ip6 daddr @vps_endpoints_v6 return\n");
     out.push_str("        ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 } return\n");
@@ -483,30 +487,368 @@ pub fn render_add_proxy_ips_script(v4: &[IpAddr], v6: &[IpAddr], ttl_secs: u32) 
     }
 }
 
+const NETLINK_BATCH_MAX_ELEMS: usize = 128;
+
+const NFNL_SUBSYS_NFTABLES_U16: u16 = 10;
+const NFNL_MSG_BATCH_BEGIN_U16: u16 = 0x10;
+const NFNL_MSG_BATCH_END_U16: u16 = 0x11;
+const NFT_MSG_NEWSETELEM_U16: u16 = (NFNL_SUBSYS_NFTABLES_U16 << 8) | 12;
+
+const NFPROTO_INET_U8: u8 = 1;
+const NFNETLINK_V0_U8: u8 = 0;
+
+const NLM_F_REQUEST_U16: u16 = 0x01;
+const NLM_F_ACK_U16: u16 = 0x04;
+const NLM_F_CREATE_U16: u16 = 0x400;
+const NLA_F_NESTED_U16: u16 = 1 << 15;
+
+const NFTA_LIST_ELEM_U16: u16 = 1;
+const NFTA_SET_ELEM_KEY_U16: u16 = 1;
+const NFTA_SET_ELEM_TIMEOUT_U16: u16 = 4;
+const NFTA_SET_ELEM_LIST_TABLE_U16: u16 = 1;
+const NFTA_SET_ELEM_LIST_SET_U16: u16 = 2;
+const NFTA_SET_ELEM_LIST_ELEMENTS_U16: u16 = 3;
+const NFTA_DATA_VALUE_U16: u16 = 1;
+
+fn align4(len: usize) -> usize {
+    (len + 3) & !3
+}
+
+fn nl_begin_msg(
+    buf: &mut Vec<u8>,
+    msg_type: u16,
+    flags: u16,
+    seq: u32,
+    family: u8,
+    res_id_be: u16,
+) -> usize {
+    let start = buf.len();
+    buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_len placeholder
+    buf.extend_from_slice(&msg_type.to_ne_bytes());
+    buf.extend_from_slice(&flags.to_ne_bytes());
+    buf.extend_from_slice(&seq.to_ne_bytes());
+    buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid = 0 (kernel)
+                                                // struct nfgenmsg
+    buf.push(family);
+    buf.push(NFNETLINK_V0_U8);
+    buf.extend_from_slice(&res_id_be.to_ne_bytes());
+    start
+}
+
+fn nl_end_msg(buf: &mut Vec<u8>, start: usize) {
+    let padded = align4(buf.len() - start);
+    buf.resize(start + padded, 0);
+    let len_u32 = padded as u32;
+    buf[start..start + 4].copy_from_slice(&len_u32.to_ne_bytes());
+}
+
+fn nl_put_attr(buf: &mut Vec<u8>, attr_type: u16, payload: &[u8]) {
+    let nla_len = (4 + payload.len()) as u16;
+    buf.extend_from_slice(&nla_len.to_ne_bytes());
+    buf.extend_from_slice(&attr_type.to_ne_bytes());
+    buf.extend_from_slice(payload);
+    let pad = align4(payload.len()) - payload.len();
+    if pad > 0 {
+        buf.resize(buf.len() + pad, 0);
+    }
+}
+
+fn nl_nest_start(buf: &mut Vec<u8>, attr_type: u16) -> usize {
+    let start = buf.len();
+    buf.extend_from_slice(&0u16.to_ne_bytes()); // nla_len placeholder
+    buf.extend_from_slice(&(attr_type | NLA_F_NESTED_U16).to_ne_bytes());
+    start
+}
+
+fn nl_nest_end(buf: &mut [u8], start: usize) {
+    let nla_len = (buf.len() - start) as u16;
+    buf[start..start + 2].copy_from_slice(&nla_len.to_ne_bytes());
+}
+
+/// Builds an atomic `NFNL_MSG_BATCH_BEGIN` -> `NFT_MSG_NEWSETELEM`... -> `NFNL_MSG_BATCH_END`
+/// netlink buffer for `table inet vilyr`, returning `(batch_bytes, ack_seqs)`.
+pub fn build_newsetelem_batch(
+    v4: &[Ipv4Addr],
+    v6: &[Ipv6Addr],
+    ttl_secs: u32,
+) -> Option<(Vec<u8>, Vec<u32>)> {
+    if v4.is_empty() && v6.is_empty() {
+        return None;
+    }
+
+    let clamped_ttl = ttl_secs.clamp(1800, 7200);
+    let timeout_ms_be = (u64::from(clamped_ttl) * 1000).to_be_bytes();
+
+    let mut buf = Vec::with_capacity(512 + (v4.len() + v6.len()) * 40);
+    let mut ack_seqs = Vec::new();
+    let mut seq: u32 = 1;
+
+    let res_nft_be = NFNL_SUBSYS_NFTABLES_U16.to_be();
+    let batch_begin = nl_begin_msg(
+        &mut buf,
+        NFNL_MSG_BATCH_BEGIN_U16,
+        NLM_F_REQUEST_U16,
+        seq,
+        0,
+        res_nft_be,
+    );
+    nl_end_msg(&mut buf, batch_begin);
+    seq = seq.wrapping_add(1);
+
+    let mut emit_chunk = |set_name: &[u8], keys: &[&[u8]]| {
+        let msg_start = nl_begin_msg(
+            &mut buf,
+            NFT_MSG_NEWSETELEM_U16,
+            NLM_F_REQUEST_U16 | NLM_F_CREATE_U16 | NLM_F_ACK_U16,
+            seq,
+            NFPROTO_INET_U8,
+            0,
+        );
+        ack_seqs.push(seq);
+        seq = seq.wrapping_add(1);
+
+        nl_put_attr(&mut buf, NFTA_SET_ELEM_LIST_TABLE_U16, b"vilyr\0");
+        nl_put_attr(&mut buf, NFTA_SET_ELEM_LIST_SET_U16, set_name);
+        let elems_nest = nl_nest_start(&mut buf, NFTA_SET_ELEM_LIST_ELEMENTS_U16);
+        for key in keys {
+            let elem_nest = nl_nest_start(&mut buf, NFTA_LIST_ELEM_U16);
+            let key_nest = nl_nest_start(&mut buf, NFTA_SET_ELEM_KEY_U16);
+            nl_put_attr(&mut buf, NFTA_DATA_VALUE_U16, key);
+            nl_nest_end(&mut buf, key_nest);
+            nl_put_attr(&mut buf, NFTA_SET_ELEM_TIMEOUT_U16, &timeout_ms_be);
+            nl_nest_end(&mut buf, elem_nest);
+        }
+        nl_nest_end(&mut buf, elems_nest);
+        nl_end_msg(&mut buf, msg_start);
+    };
+
+    for chunk in v4.chunks(NETLINK_BATCH_MAX_ELEMS) {
+        let octets: Vec<[u8; 4]> = chunk.iter().map(|ip| ip.octets()).collect();
+        let refs: Vec<&[u8]> = octets.iter().map(|o| o.as_slice()).collect();
+        emit_chunk(b"proxy_v4\0", &refs);
+    }
+
+    for chunk in v6.chunks(NETLINK_BATCH_MAX_ELEMS) {
+        let octets: Vec<[u8; 16]> = chunk.iter().map(|ip| ip.octets()).collect();
+        let refs: Vec<&[u8]> = octets.iter().map(|o| o.as_slice()).collect();
+        emit_chunk(b"proxy_v6\0", &refs);
+    }
+
+    let batch_end = nl_begin_msg(
+        &mut buf,
+        NFNL_MSG_BATCH_END_U16,
+        NLM_F_REQUEST_U16,
+        seq,
+        0,
+        res_nft_be,
+    );
+    nl_end_msg(&mut buf, batch_end);
+
+    Some((buf, ack_seqs))
+}
+
+#[cfg(target_os = "linux")]
+fn netlink_add_proxy_ips_sync(
+    v4: &[Ipv4Addr],
+    v6: &[Ipv6Addr],
+    ttl_secs: u32,
+) -> Result<(), RoutingError> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const NETLINK_NETFILTER_PROTO: libc::c_int = 12;
+    const NLMSG_ERROR_U16: u16 = 2;
+
+    if v4.is_empty() && v6.is_empty() {
+        return Ok(());
+    }
+
+    let fd_raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            NETLINK_NETFILTER_PROTO,
+        )
+    };
+    if fd_raw < 0 {
+        return Err(RoutingError::Nft(format!(
+            "socket(AF_NETLINK) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd_raw) };
+
+    let tv = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
+    unsafe {
+        let _ = libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const tv).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const tv).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        let mut sa: libc::sockaddr_nl = std::mem::zeroed();
+        sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        if libc::bind(
+            fd.as_raw_fd(),
+            (&raw const sa).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        ) < 0
+        {
+            return Err(RoutingError::Nft(format!(
+                "bind(AF_NETLINK) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+
+    // Split large slices into bounded batches so each kernel netlink message stays well under socket limits.
+    let v4_batches: Vec<&[Ipv4Addr]> = if v4.is_empty() {
+        Vec::new()
+    } else {
+        v4.chunks(NETLINK_BATCH_MAX_ELEMS).collect()
+    };
+    let v6_batches: Vec<&[Ipv6Addr]> = if v6.is_empty() {
+        Vec::new()
+    } else {
+        v6.chunks(NETLINK_BATCH_MAX_ELEMS).collect()
+    };
+
+    let mut pairs: Vec<(&[Ipv4Addr], &[Ipv6Addr])> = Vec::new();
+    let max_len = v4_batches.len().max(v6_batches.len());
+    for idx in 0..max_len {
+        let b4 = v4_batches.get(idx).copied().unwrap_or(&[]);
+        let b6 = v6_batches.get(idx).copied().unwrap_or(&[]);
+        pairs.push((b4, b6));
+    }
+
+    let mut recv_buf = vec![0u8; 8192];
+    for (b4, b6) in pairs {
+        let Some((batch, ack_seqs)) = build_newsetelem_batch(b4, b6, ttl_secs) else {
+            continue;
+        };
+        let mut pending: HashSet<u32> = ack_seqs.into_iter().collect();
+
+        let sent = unsafe { libc::send(fd.as_raw_fd(), batch.as_ptr().cast(), batch.len(), 0) };
+        if sent < 0 {
+            return Err(RoutingError::Nft(format!(
+                "send(AF_NETLINK) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if (sent as usize) != batch.len() {
+            return Err(RoutingError::Nft(format!(
+                "short netlink send: {sent} of {} bytes",
+                batch.len()
+            )));
+        }
+
+        while !pending.is_empty() {
+            let n = unsafe {
+                libc::recv(
+                    fd.as_raw_fd(),
+                    recv_buf.as_mut_ptr().cast(),
+                    recv_buf.len(),
+                    0,
+                )
+            };
+            if n < 0 {
+                return Err(RoutingError::Nft(format!(
+                    "recv(AF_NETLINK) failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            let total = n as usize;
+            let mut off = 0usize;
+            while off + 16 <= total {
+                let nlmsg_len =
+                    u32::from_ne_bytes(recv_buf[off..off + 4].try_into().unwrap()) as usize;
+                if nlmsg_len < 16 || off + nlmsg_len > total {
+                    break;
+                }
+                let nlmsg_type = u16::from_ne_bytes(recv_buf[off + 4..off + 6].try_into().unwrap());
+                let nlmsg_seq = u32::from_ne_bytes(recv_buf[off + 8..off + 12].try_into().unwrap());
+
+                if nlmsg_type == NLMSG_ERROR_U16 && nlmsg_len >= 20 {
+                    let err_code =
+                        i32::from_ne_bytes(recv_buf[off + 16..off + 20].try_into().unwrap());
+                    let ack_seq = if nlmsg_len >= 36 {
+                        u32::from_ne_bytes(recv_buf[off + 28..off + 32].try_into().unwrap())
+                    } else {
+                        nlmsg_seq
+                    };
+                    if err_code != 0 {
+                        let errno = -err_code;
+                        let os_err = std::io::Error::from_raw_os_error(errno);
+                        return Err(RoutingError::Nft(format!(
+                            "netlink NFT_MSG_NEWSETELEM rejected (seq={ack_seq}): {os_err}"
+                        )));
+                    }
+                    pending.remove(&ack_seq);
+                }
+                off += align4(nlmsg_len);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub type NftFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, RoutingError>> + Send + 'a>>;
 
 /// Abstraction over nftables execution (`SystemNftDriver` in production, `DryRunNftDriver` in tests).
 pub trait NftDriver: Send + Sync {
     fn check_syntax<'a>(&'a self, script: &'a str) -> NftFuture<'a, ()>;
     fn apply_script<'a>(&'a self, script: &'a str) -> NftFuture<'a, ()>;
+    fn add_proxy_ips<'a>(
+        &'a self,
+        v4: &'a [IpAddr],
+        v6: &'a [IpAddr],
+        ttl_secs: u32,
+    ) -> NftFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(script) = render_add_proxy_ips_script(v4, v6, ttl_secs) {
+                self.apply_script(&script).await
+            } else {
+                Ok(())
+            }
+        })
+    }
     fn configure_tproxy_policy_routing<'a>(&'a self, enable: bool) -> NftFuture<'a, ()>;
     fn teardown<'a>(&'a self) -> NftFuture<'a, ()>;
 }
 
-/// Real `nft` binary driver invoking `/usr/sbin/nft` or `nft` on stdin (`-f -`).
+/// Real `nft` binary driver invoking `/usr/sbin/nft` or `nft` on stdin (`-f -`),
+/// serialized via `exec_lock` with zero-fork Linux Netlink batching for DNS IP updates.
 #[derive(Debug, Clone)]
 pub struct SystemNftDriver {
     nft_bin: String,
+    exec_lock: Arc<Mutex<()>>,
 }
 
 impl SystemNftDriver {
     pub fn new(nft_bin: impl Into<String>) -> Self {
         Self {
             nft_bin: nft_bin.into(),
+            exec_lock: Arc::new(Mutex::new(())),
         }
     }
 
     async fn run_nft(&self, check_only: bool, script: &str) -> Result<(), RoutingError> {
+        let _guard = self.exec_lock.lock().await;
+        self.run_nft_unlocked(check_only, script).await
+    }
+
+    async fn run_nft_unlocked(&self, check_only: bool, script: &str) -> Result<(), RoutingError> {
         let mut cmd = Command::new(&self.nft_bin);
         if check_only {
             cmd.arg("-c");
@@ -546,6 +888,60 @@ impl NftDriver for SystemNftDriver {
 
     fn apply_script<'a>(&'a self, script: &'a str) -> NftFuture<'a, ()> {
         Box::pin(self.run_nft(false, script))
+    }
+
+    fn add_proxy_ips<'a>(
+        &'a self,
+        v4: &'a [IpAddr],
+        v6: &'a [IpAddr],
+        ttl_secs: u32,
+    ) -> NftFuture<'a, ()> {
+        Box::pin(async move {
+            let v4_addrs: Vec<Ipv4Addr> = v4
+                .iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(a) => Some(*a),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
+            let v6_addrs: Vec<Ipv6Addr> = v6
+                .iter()
+                .filter_map(|ip| match ip {
+                    IpAddr::V6(a) => Some(*a),
+                    IpAddr::V4(_) => None,
+                })
+                .collect();
+            if v4_addrs.is_empty() && v6_addrs.is_empty() {
+                return Ok(());
+            }
+
+            let _guard = self.exec_lock.lock().await;
+
+            #[cfg(target_os = "linux")]
+            {
+                let v4_c = v4_addrs;
+                let v6_c = v6_addrs;
+                let nl_res = tokio::task::spawn_blocking(move || {
+                    netlink_add_proxy_ips_sync(&v4_c, &v6_c, ttl_secs)
+                })
+                .await
+                .map_err(|e| RoutingError::Nft(format!("netlink task join failed: {e}")))?;
+
+                match nl_res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        tracing::warn!(
+                            "netlink add_proxy_ips failed ({e}); falling back to nft CLI"
+                        );
+                    }
+                }
+            }
+
+            if let Some(script) = render_add_proxy_ips_script(v4, v6, ttl_secs) {
+                self.run_nft_unlocked(false, &script).await?;
+            }
+            Ok(())
+        })
     }
 
     fn configure_tproxy_policy_routing<'a>(&'a self, enable: bool) -> NftFuture<'a, ()> {
@@ -701,6 +1097,8 @@ mod tests {
         assert!(script.contains("chain dns_prerouting"));
         assert!(script.contains("chain block_filter"));
         assert!(script.contains("meta mark 0xff return"));
+        assert!(script.contains("iifname \"lo\" return"));
+        assert!(script.contains("fib daddr type { local, broadcast, multicast } return"));
         assert!(script.contains("203.0.113.10"));
         assert!(script.contains("redirect to :12345"));
         assert!(script.contains("redirect to :5353"));
@@ -753,5 +1151,50 @@ mod tests {
         assert!(script.contains("meta l4proto != udp return"));
         assert!(script.contains("udp dport 53 return"));
         assert!(script.contains("reject\n"));
+    }
+
+    #[test]
+    fn builds_aligned_netlink_newsetelem_batch() {
+        assert!(build_newsetelem_batch(&[], &[], 60).is_none());
+
+        let v4 = vec![Ipv4Addr::new(142, 250, 74, 14)];
+        let v6 = vec!["2606:4700:7::1".parse::<Ipv6Addr>().expect("v6")];
+        // Low TTL should clamp to 1800s -> 1_800_000 ms
+        let (buf, acks) = build_newsetelem_batch(&v4, &v6, 30).expect("batch");
+        assert_eq!(acks, vec![2, 3]);
+        assert_eq!(buf.len() % 4, 0);
+
+        // Parse top-level netlink message headers to confirm BATCH_BEGIN -> 2x NEWSETELEM -> BATCH_END
+        let mut off = 0usize;
+        let mut msg_types = Vec::new();
+        while off < buf.len() {
+            let nlmsg_len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            assert_eq!(nlmsg_len % 4, 0);
+            assert!(off + nlmsg_len <= buf.len());
+            let nlmsg_type = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
+            msg_types.push(nlmsg_type);
+            off += nlmsg_len;
+        }
+        assert_eq!(
+            msg_types,
+            vec![
+                NFNL_MSG_BATCH_BEGIN_U16,
+                NFT_MSG_NEWSETELEM_U16,
+                NFT_MSG_NEWSETELEM_U16,
+                NFNL_MSG_BATCH_END_U16
+            ]
+        );
+
+        let expected_ms_be = (1800u64 * 1000).to_be_bytes();
+        assert!(buf.windows(8).any(|w| w == expected_ms_be));
+        assert!(buf.windows(4).any(|w| w == [142, 250, 74, 14]));
+        assert!(buf.windows(16).any(|w| w == v6[0].octets()));
+        assert!(buf.windows(b"proxy_v4\0".len()).any(|w| w == b"proxy_v4\0"));
+        assert!(buf.windows(b"proxy_v6\0".len()).any(|w| w == b"proxy_v6\0"));
+
+        // >128 IPs split into multiple NFT_MSG_NEWSETELEM messages
+        let many: Vec<Ipv4Addr> = (0..130u8).map(|i| Ipv4Addr::new(198, 51, 100, i)).collect();
+        let (_, many_acks) = build_newsetelem_batch(&many, &[], 3600).expect("many");
+        assert_eq!(many_acks, vec![2, 3]);
     }
 }

@@ -100,6 +100,7 @@ impl AppState {
             &refilter_domains,
             &refilter_cidrs,
         )?);
+        drop(refilter_domains);
         let sup = self.supervisor.snapshot().await;
         // Fail open whenever core is SafeMode or Stopped so nftables never redirects into a dead port.
         let effective_bypass = new_cfg.bypass_enabled
@@ -109,9 +110,12 @@ impl AppState {
 
         let eff_mode = self.effective_tproxy_mode(&new_cfg);
         let params = build_nft_params(&nft_cfg, eff_mode, &refilter_cidrs)?;
+        drop(refilter_cidrs);
         let script = render_vilyr_ruleset(&params)?;
+        drop(params);
 
         self.nft.apply_script(&script).await?;
+        drop(script);
         let need_tproxy_policy = !effective_bypass
             && new_cfg.routing.preset != vilyr_core::RoutingPreset::DirectOnly
             && eff_mode == TproxyMode::Tproxy;

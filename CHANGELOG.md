@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.5] - 2026-12-02
+
+### Fixed
+- **Critical**: Eliminated the `nft -f -` fork-storm during DNS bursts on low-RAM routers (256 MiB / `mtk-wdt` 30s hardware watchdog) by updating `proxy_v4` / `proxy_v6` directly via Linux `AF_NETLINK` `NFT_MSG_NEWSETELEM` batches with a coalescing DNS IP batcher (`ProxyIpBatcher`), serializing CLI `nft` execution behind `exec_lock`, and dropping duplicate `re:filter` buffers early during ruleset commits.
+- Hardened `dns_prerouting` and `prerouting` chains with `iifname "lo" return` and `fib daddr type { local, broadcast, multicast } return` guards so router-terminated and WAN return flows are safely bypassed in both `Tproxy` and `AllProxy` modes.
+
 ## [0.1.4] - 2026-12-02
 
 ### Fixed
