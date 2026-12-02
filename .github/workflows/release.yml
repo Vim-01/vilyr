@@ -46,13 +46,13 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             asset: vilyrd-linux-x86_64-musl
-            use_cross: false
+            builder: native
           - target: aarch64-unknown-linux-musl
             asset: vilyrd-linux-aarch64-musl
-            use_cross: true
+            builder: docker-musl
           - target: armv7-unknown-linux-musleabihf
             asset: vilyrd-linux-armv7-musleabihf
-            use_cross: true
+            builder: cross
     steps:
       - uses: actions/checkout@v4
 
@@ -62,16 +62,17 @@ jobs:
           path: backend/ui-dist
 
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.builder != 'docker-musl'
 
       - name: Install native musl toolchain (x86_64)
-        if: matrix.use_cross == false
+        if: matrix.builder == 'native'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
           rustup target add ${{ matrix.target }}
 
       - name: Install cross
-        if: matrix.use_cross == true
+        if: matrix.builder == 'cross'
         uses: taiki-e/install-action@v2
         with:
           tool: cross
@@ -79,15 +80,29 @@ jobs:
       - name: Build static release binary (${{ matrix.target }})
         run: |
           touch backend/crates/vilyr-web/src/routes.rs
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --manifest-path backend/Cargo.toml --release --locked --target ${{ matrix.target }} -p vilyrd --features vilyr-web/embed-ui
-          else
-            CC_x86_64_unknown_linux_musl=musl-gcc \
-            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
-            cargo build --manifest-path backend/Cargo.toml --release --locked --target ${{ matrix.target }} -p vilyrd --features vilyr-web/embed-ui
-          fi
           mkdir -p release-assets
-          cp "backend/target/${{ matrix.target }}/release/vilyrd" "release-assets/${{ matrix.asset }}"
+          case "${{ matrix.builder }}" in
+            docker-musl)
+              mkdir -p "$PWD/.musl-target"
+              docker run --rm \
+                -v "$PWD/backend:/work" \
+                -v "$PWD/.musl-target:/musl_target" \
+                -w /work \
+                messense/rust-musl-cross:aarch64-musl \
+                cargo build --release --locked --target ${{ matrix.target }} --target-dir /musl_target -p vilyrd --features vilyr-web/embed-ui
+              cp ".musl-target/${{ matrix.target }}/release/vilyrd" "release-assets/${{ matrix.asset }}"
+              ;;
+            cross)
+              cross build --manifest-path backend/Cargo.toml --release --locked --target ${{ matrix.target }} -p vilyrd --features vilyr-web/embed-ui
+              cp "backend/target/${{ matrix.target }}/release/vilyrd" "release-assets/${{ matrix.asset }}"
+              ;;
+            native)
+              CC_x86_64_unknown_linux_musl=musl-gcc \
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+              cargo build --manifest-path backend/Cargo.toml --release --locked --target ${{ matrix.target }} -p vilyrd --features vilyr-web/embed-ui
+              cp "backend/target/${{ matrix.target }}/release/vilyrd" "release-assets/${{ matrix.asset }}"
+              ;;
+          esac
           chmod 0755 "release-assets/${{ matrix.asset }}"
 
       - uses: actions/upload-artifact@v4
