@@ -1,0 +1,20 @@
+{
+  "name": "shunt-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node scripts/compress-dist.mjs",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@preact/signals": "^2.0.0",
+    "preact": "^10.25.4"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.9.2",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}

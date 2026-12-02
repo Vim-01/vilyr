@@ -1,0 +1,249 @@
+import type { ComponentChildren, JSX } from 'preact';
+import { useEffect } from 'preact/hooks';
+import { api } from '../api';
+import { t } from '../i18n';
+import { applyRollbackUpdate, notify, refreshAll, rollbackBanner, toasts } from '../store';
+import type { CoreStatus } from '../types';
+
+export type ButtonVariant = 'filled' | 'tonal' | 'outlined' | 'text' | 'danger';
+
+interface RippleButtonProps {
+  children: ComponentChildren;
+  variant?: ButtonVariant;
+  size?: 'md' | 'sm';
+  disabled?: boolean;
+  type?: 'button' | 'submit';
+  className?: string;
+  onClick?: (e: MouseEvent) => void;
+  title?: string;
+}
+
+export function RippleButton({
+  children,
+  variant = 'filled',
+  size = 'md',
+  disabled = false,
+  type = 'button',
+  className = '',
+  onClick,
+  title,
+}: RippleButtonProps): JSX.Element {
+  const handleClick = (e: MouseEvent) => {
+    if (disabled) return;
+    const btn = e.currentTarget as HTMLButtonElement;
+    const rect = btn.getBoundingClientRect();
+    const d = Math.max(rect.width, rect.height);
+    const wave = document.createElement('span');
+    wave.className = 'ripple-wave';
+    wave.style.width = `${d}px`;
+    wave.style.height = `${d}px`;
+    wave.style.left = `${(e.clientX || rect.left + rect.width / 2) - rect.left - d / 2}px`;
+    wave.style.top = `${(e.clientY || rect.top + rect.height / 2) - rect.top - d / 2}px`;
+    btn.appendChild(wave);
+    window.setTimeout(() => wave.remove(), 500);
+    onClick?.(e);
+  };
+
+  return (
+    <button
+      type={type}
+      disabled={disabled}
+      title={title}
+      className={`m3-btn m3-btn-${variant} ${size === 'sm' ? 'm3-btn-sm' : ''} ${className}`}
+      onClick={handleClick}
+    >
+      {children}
+    </button>
+  );
+}
+
+interface M3SwitchProps {
+  checked: boolean;
+  disabled?: boolean;
+  label?: string;
+  onChange: (next: boolean) => void;
+}
+
+export function M3Switch({ checked, disabled, label, onChange }: M3SwitchProps): JSX.Element {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      className={`m3-switch ${checked ? 'on' : ''}`}
+      onClick={() => !disabled && onChange(!checked)}
+    >
+      <span className="m3-switch-thumb">{checked ? '✓' : '×'}</span>
+    </button>
+  );
+}
+
+export function SegmentedControl<T extends string>({
+  options,
+  value,
+  onChange,
+}: {
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (val: T) => void;
+}): JSX.Element {
+  return (
+    <div className="segmented" role="group">
+      {options.map((opt) => (
+        <button
+          key={opt.value}
+          type="button"
+          className={`seg-btn ${opt.value === value ? 'active' : ''}`}
+          onClick={() => onChange(opt.value)}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function ModalSheet({
+  open,
+  title,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  children: ComponentChildren;
+}): JSX.Element | null {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  if (!open) return null;
+  return (
+    <div
+      className="modal-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal-sheet" role="dialog" aria-modal="true" aria-label={title}>
+        <div className="card-header">
+          <h3 className="card-title">{title}</h3>
+          <RippleButton variant="text" size="sm" onClick={onClose}>
+            ✕
+          </RippleButton>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+export function CoreStatusChip({
+  status,
+  bypass,
+}: {
+  status: CoreStatus;
+  bypass: boolean;
+}): JSX.Element {
+  if (bypass) {
+    return <span className="chip chip-warning">{t('statusBypass')}</span>;
+  }
+  if (status === 'running') {
+    return <span className="chip chip-success">{t('statusRunning')}</span>;
+  }
+  if (status === 'safe_mode') {
+    return <span className="chip chip-error">{t('statusSafeMode')}</span>;
+  }
+  if (status === 'starting') {
+    return <span className="chip chip-primary">{t('statusStarting')}</span>;
+  }
+  return <span className="chip">{t('statusStopped')}</span>;
+}
+
+export function RollbackBanner(): JSX.Element | null {
+  const rb = rollbackBanner.value;
+  if (!rb.pending) return null;
+
+  const pct = Math.max(0, Math.min(100, (rb.remaining_secs / 30) * 100));
+  const dash = 100.5;
+  const offset = dash - (dash * pct) / 100;
+
+  const confirmNow = async () => {
+    try {
+      const next = await api.confirmActivation();
+      applyRollbackUpdate(next);
+      await refreshAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  const revertNow = async () => {
+    try {
+      await api.revertActivation();
+      applyRollbackUpdate({ pending: false, remaining_secs: 0 });
+      await refreshAll();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), true);
+    }
+  };
+
+  return (
+    <div className="rollback-banner" role="alert">
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+        <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
+          <circle cx="20" cy="20" r="16" fill="none" stroke="currentColor" stroke-opacity="0.24" stroke-width="4" />
+          <circle
+            cx="20"
+            cy="20"
+            r="16"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="4"
+            stroke-dasharray={dash}
+            stroke-dashoffset={offset}
+            transform="rotate(-90 20 20)"
+          />
+          <text x="20" y="24" text-anchor="middle" fill="currentColor" font-size="11" font-weight="700">
+            {rb.remaining_secs}s
+          </text>
+        </svg>
+        <div>
+          <div style={{ fontWeight: 700 }}>{t('rollbackTitle')}</div>
+          <div style={{ fontSize: '0.84rem' }}>
+            {t('rollbackDesc')} <strong>{rb.remaining_secs}s</strong>
+            {rb.reason ? ` (${rb.reason})` : ''}
+          </div>
+        </div>
+      </div>
+      <div className="chip-row">
+        <RippleButton variant="outlined" size="sm" onClick={revertNow}>
+          {t('rollbackRevert')}
+        </RippleButton>
+        <RippleButton variant="filled" size="sm" onClick={confirmNow}>
+          {t('rollbackConfirm')}
+        </RippleButton>
+      </div>
+    </div>
+  );
+}
+
+export function ToastStack(): JSX.Element {
+  return (
+    <div className="toast-stack" aria-live="polite">
+      {toasts.value.map((item) => (
+        <div key={item.id} className={`toast ${item.isError ? 'toast-error' : ''}`}>
+          {item.message}
+        </div>
+      ))}
+    </div>
+  );
+}

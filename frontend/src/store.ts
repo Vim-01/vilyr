@@ -1,0 +1,229 @@
+import { signal } from '@preact/signals';
+import { api, connectSse, setCsrfToken, setUnauthorizedHandler } from './api';
+import { setLanguage } from './i18n';
+import { applyMaterialYouTheme, loadSavedTheme, saveThemeLocal } from './theme/m3Theme';
+import type {
+  AccessSettings,
+  AppTab,
+  CoreStatus,
+  EngineViewResponse,
+  Language,
+  LanDevice,
+  NodeConfig,
+  RollbackStatusView,
+  RoutingConfig,
+  SessionStatusView,
+  SnapshotMeta,
+  StatusResponse,
+  SubscriptionConfig,
+  SysctlState,
+  SystemTelemetry,
+  ThemeMode,
+  ThemeSeed,
+} from './types';
+
+export interface ToastItem {
+  id: number;
+  message: string;
+  isError: boolean;
+}
+
+const savedTheme = loadSavedTheme();
+
+export const activeTab = signal<AppTab>('overview');
+export const sessionState = signal<SessionStatusView | null>(null);
+export const statusState = signal<StatusResponse | null>(null);
+export const nodesState = signal<NodeConfig[]>([]);
+export const subsState = signal<SubscriptionConfig[]>([]);
+export const routingState = signal<RoutingConfig | null>(null);
+export const devicesState = signal<LanDevice[]>([]);
+export const engineState = signal<EngineViewResponse | null>(null);
+export const sysctlState = signal<SysctlState | null>(null);
+export const snapshotsState = signal<SnapshotMeta[]>([]);
+export const telemetryState = signal<SystemTelemetry | null>(null);
+export const logLines = signal<string[]>([]);
+export const rollbackBanner = signal<RollbackStatusView>({ pending: false, remaining_secs: 0 });
+export const themeSeed = signal<ThemeSeed>(savedTheme.seed);
+export const themeMode = signal<ThemeMode>(savedTheme.mode);
+export const systemAccentDetected = signal<boolean>(false);
+export const toasts = signal<ToastItem[]>([]);
+
+let toastSeq = 1;
+let stopSse: (() => void) | null = null;
+let countdownTimer: number | null = null;
+
+export function notify(message: string, isError = false): void {
+  const id = toastSeq++;
+  toasts.value = [...toasts.value.slice(-3), { id, message, isError }];
+  window.setTimeout(() => {
+    toasts.value = toasts.value.filter((t) => t.id !== id);
+  }, isError ? 5200 : 3200);
+}
+
+export function applyThemePreference(seed: ThemeSeed, mode: ThemeMode): void {
+  themeSeed.value = seed;
+  themeMode.value = mode;
+  saveThemeLocal(seed, mode);
+  const res = applyMaterialYouTheme(seed, mode);
+  systemAccentDetected.value = res.systemDetected;
+}
+
+export async function syncAccessPreference(patch: Partial<AccessSettings>): Promise<void> {
+  const cur = statusState.value?.access;
+  if (!cur) return;
+  const merged: AccessSettings = { ...cur, ...patch };
+  try {
+    const saved = await api.updateAccess(merged);
+    if (statusState.value) {
+      statusState.value = { ...statusState.value, access: saved };
+    }
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+function startRollbackCountdown(rb: RollbackStatusView): void {
+  rollbackBanner.value = rb;
+  if (countdownTimer !== null) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+  if (!rb.pending) return;
+
+  countdownTimer = window.setInterval(() => {
+    const cur = rollbackBanner.value;
+    if (!cur.pending) {
+      if (countdownTimer !== null) clearInterval(countdownTimer);
+      countdownTimer = null;
+      return;
+    }
+    if (cur.remaining_secs <= 1) {
+      rollbackBanner.value = { pending: false, remaining_secs: 0, reason: cur.reason };
+      if (countdownTimer !== null) clearInterval(countdownTimer);
+      countdownTimer = null;
+      void refreshAll();
+    } else {
+      rollbackBanner.value = { ...cur, remaining_secs: cur.remaining_secs - 1 };
+    }
+  }, 1000);
+}
+
+export function applyRollbackUpdate(rb: RollbackStatusView): void {
+  startRollbackCountdown(rb);
+}
+
+export function disconnectRealtime(): void {
+  if (stopSse) {
+    stopSse();
+    stopSse = null;
+  }
+  if (countdownTimer !== null) {
+    clearInterval(countdownTimer);
+    countdownTimer = null;
+  }
+}
+
+export function startRealtime(): void {
+  disconnectRealtime();
+  stopSse = connectSse({
+    onStatus: (ev) => {
+      if (statusState.value) {
+        statusState.value = {
+          ...statusState.value,
+          bypass_enabled: ev.bypass_enabled,
+          active_node_id: ev.active_node_id,
+          supervisor: {
+            ...statusState.value.supervisor,
+            status: ev.core_status as CoreStatus,
+          },
+        };
+      }
+      if (ev.core_status === 'safe_mode') {
+        void refreshAll();
+      }
+    },
+    onRollback: (ev) => {
+      startRollbackCountdown(ev);
+      if (!ev.pending) {
+        void refreshAll();
+      }
+    },
+    onLog: (ev) => {
+      logLines.value = [...logLines.value.slice(-299), ev.line];
+    },
+    onTelemetry: (ev) => {
+      if (telemetryState.value) {
+        telemetryState.value = {
+          ...telemetryState.value,
+          mem_available_kib: ev.mem_available_kib,
+          shuntd_rss_kib: ev.shuntd_rss_kib,
+          core_rss_kib: ev.core_rss_kib,
+          conntrack_count: ev.conntrack_count,
+        };
+      }
+    },
+  });
+}
+
+export async function refreshAll(): Promise<void> {
+  const [st, nd, rt, eng, sys, snaps, tel, logs] = await Promise.all([
+    api.getStatus(),
+    api.getNodes(),
+    api.getRouting(),
+    api.getEngine(),
+    api.getSysctl().catch(() => null),
+    api.listSnapshots(),
+    api.getTelemetry(),
+    api.getLogs(200),
+  ]);
+
+  statusState.value = st;
+  nodesState.value = nd.nodes;
+  subsState.value = nd.subscriptions;
+  routingState.value = rt.routing;
+  devicesState.value = rt.discovered_devices;
+  engineState.value = eng;
+  sysctlState.value = sys;
+  snapshotsState.value = snaps;
+  telemetryState.value = tel;
+  logLines.value = logs.lines;
+  startRollbackCountdown(st.rollback);
+
+  if (st.access.ui_language === 'ru' || st.access.ui_language === 'en') {
+    setLanguage(st.access.ui_language as Language);
+  }
+  const s = st.access.theme_seed as ThemeSeed;
+  const m = st.access.theme_mode as ThemeMode;
+  if (s && m) {
+    applyThemePreference(s, m);
+  }
+}
+
+export async function bootstrapApp(): Promise<void> {
+  applyThemePreference(themeSeed.value, themeMode.value);
+
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    mq.addEventListener('change', () => {
+      applyThemePreference(themeSeed.value, themeMode.value);
+    });
+  }
+
+  setUnauthorizedHandler(() => {
+    setCsrfToken(null);
+    disconnectRealtime();
+    sessionState.value = { initialized: true, authenticated: false };
+  });
+
+  try {
+    const sess = await api.getSession();
+    sessionState.value = sess;
+    setCsrfToken(sess.csrf_token);
+    if (sess.authenticated) {
+      await refreshAll();
+      startRealtime();
+    }
+  } catch (err) {
+    notify(err instanceof Error ? err.message : String(err), true);
+  }
+}
