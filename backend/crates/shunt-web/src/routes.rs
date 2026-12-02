@@ -2,7 +2,9 @@ use crate::auth::{extract_session_cookie, SessionInfo, SessionStatusView, SESSIO
 use crate::error::WebError;
 use crate::rollback::RollbackStatusView;
 use crate::sse::SseMessage;
-use crate::state::{node_compatible_with_config, validate_bin_path, AppState};
+use crate::state::{
+    engine_compatible_with_mode, node_compatible_with_config, validate_bin_path, AppState,
+};
 use crate::telemetry::{collect_telemetry, discover_lan_devices, LanDevice, SystemTelemetry};
 use axum::extract::{ConnectInfo, Extension, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -590,6 +592,10 @@ async fn activate_node(
         .find(|n| n.id == id)
         .ok_or_else(|| WebError::NotFound(format!("node '{id}' not found")))?;
     node_compatible_with_config(node, &prev_cfg)?;
+    engine_compatible_with_mode(
+        prev_cfg.tuning.engine,
+        state.effective_tproxy_mode(&prev_cfg),
+    )?;
 
     let mut new_cfg = prev_cfg.clone();
     new_cfg.active_node_id = Some(id.clone());
@@ -1021,6 +1027,7 @@ async fn switch_engine(
     if let Some(active) = new_cfg.active_node() {
         node_compatible_with_config(active, &new_cfg)?;
     }
+    engine_compatible_with_mode(new_cfg.tuning.engine, state.effective_tproxy_mode(&new_cfg))?;
 
     state.supervisor.clear_safe_mode().await;
     if req.skip_rollback {
@@ -1064,6 +1071,7 @@ async fn update_engine_tuning(
     if let Some(active) = cfg.active_node() {
         node_compatible_with_config(active, &cfg)?;
     }
+    engine_compatible_with_mode(cfg.tuning.engine, state.effective_tproxy_mode(&cfg))?;
     if !cfg.bypass_enabled && cfg.active_node().is_some() {
         let mode = state.effective_tproxy_mode(&cfg);
         state
@@ -1253,16 +1261,31 @@ async fn run_self_check(
     let mut checks = Vec::new();
 
     // 1. Kernel nftables check
+    let effective_mode = state.effective_tproxy_mode(&cfg);
     checks.push(SelfCheckItem {
         name: "kernel_nftables",
         ok: state.kernel_caps.has_nft_core,
         detail: format!(
             "effective_mode={:?} (redir={}, tproxy={}, socket={})",
-            state.effective_tproxy_mode(&cfg),
+            effective_mode,
             state.kernel_caps.has_nft_redir,
             state.kernel_caps.has_nft_tproxy,
             state.kernel_caps.has_nft_socket
         ),
+    });
+
+    // 1b. Engine vs kernel TPROXY/Redirect compatibility check
+    let compat = engine_compatible_with_mode(cfg.tuning.engine, effective_mode);
+    checks.push(SelfCheckItem {
+        name: "engine_tproxy_compat",
+        ok: compat.is_ok(),
+        detail: match compat {
+            Ok(()) => format!(
+                "{:?} compatible with {:?}",
+                cfg.tuning.engine, effective_mode
+            ),
+            Err(e) => e.to_string(),
+        },
     });
 
     // 2. Active binary existence
@@ -1578,7 +1601,10 @@ mod tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    fn test_state(name: &str) -> (AppState, std::path::PathBuf) {
+    fn test_state_with_caps(
+        name: &str,
+        caps: KernelCapabilities,
+    ) -> (AppState, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1587,11 +1613,20 @@ mod tests {
             std::env::temp_dir().join(format!("shunt_web_{name}_{}_{nanos}", std::process::id()));
         let store = ConfigStore::new(&dir).expect("store");
         let nft = Arc::new(DryRunNftDriver::new());
-        let caps = KernelCapabilities::from_modules_and_probes("", true, true, false, false);
         let sysctl = SysctlManager::new(&dir);
         let mut st = AppState::initialize(store, nft, caps, sysctl, false).expect("init");
         st.rollback_window = Duration::from_millis(180);
         (st, dir)
+    }
+
+    fn test_state(name: &str) -> (AppState, std::path::PathBuf) {
+        let caps = KernelCapabilities::from_modules_and_probes("", true, true, false, false);
+        test_state_with_caps(name, caps)
+    }
+
+    fn test_state_tproxy(name: &str) -> (AppState, std::path::PathBuf) {
+        let caps = KernelCapabilities::from_modules_and_probes("", true, true, true, true);
+        test_state_with_caps(name, caps)
     }
 
     async fn body_json(resp: Response) -> serde_json::Value {
@@ -1710,7 +1745,7 @@ mod tests {
 
     #[tokio::test]
     async fn dead_mans_switch_auto_reverts_and_sse_enforces_8_client_cap() {
-        let (st, dir) = test_state("rollback_sse");
+        let (st, dir) = test_state_tproxy("rollback_sse");
         let app = build_router(st.clone());
 
         let mut lan_req = Request::builder()
@@ -1777,7 +1812,7 @@ mod tests {
 
     #[tokio::test]
     async fn security_and_validation_regression_checks() {
-        let (st, dir) = test_state("sec_regress");
+        let (st, dir) = test_state_tproxy("sec_regress");
         let app = build_router(st.clone());
 
         let mut lan_req = Request::builder()
@@ -1923,6 +1958,53 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(260)).await;
         assert!(st.config.read().await.bypass_enabled);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn switch_engine_rejects_xray_rust_on_redirect_only_kernel() {
+        let (st, dir) = test_state("redirect_guard");
+        let app = build_router(st.clone());
+
+        let mut lan_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/setup")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"username":"admin","password":"strongpassword1"}"#,
+            ))
+            .expect("req");
+        lan_req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:40000".parse::<SocketAddr>().expect("sa"),
+        ));
+        let setup_resp = app.clone().oneshot(lan_req).await.expect("oneshot");
+        let cookie = setup_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("cookie")
+            .to_str()
+            .expect("str")
+            .split(';')
+            .next()
+            .expect("kv")
+            .to_string();
+        let csrf = body_json(setup_resp).await["csrf_token"]
+            .as_str()
+            .expect("csrf")
+            .to_string();
+
+        let sw_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/engine/switch")
+            .header(header::COOKIE, &cookie)
+            .header("x-csrf-token", &csrf)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"engine":"xray_rust"}"#))
+            .expect("req");
+        let sw_resp = app.oneshot(sw_req).await.expect("oneshot");
+        assert_eq!(sw_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(st.config.read().await.tuning.engine, EngineKind::XrayCore);
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -227,6 +227,21 @@ impl AppState {
     }
 }
 
+/// Checks whether the selected engine is compatible with the effective nftables packet interception mode.
+pub fn engine_compatible_with_mode(
+    engine: shunt_core::EngineKind,
+    effective_mode: shunt_core::TproxyMode,
+) -> Result<(), WebError> {
+    if engine == shunt_core::EngineKind::XrayRust
+        && effective_mode == shunt_core::TproxyMode::Redirect
+    {
+        return Err(WebError::BadRequest(
+            "xray-rust requires Linux TPROXY (kmod-nft-tproxy + kmod-nft-socket); this kernel is in Redirect mode — install kmod-nft-tproxy or keep Xray-core".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Checks whether a node requires immediate warning when switching engines (e.g. Hysteria2 on `xray-rust`).
 pub fn node_compatible_with_config(node: &NodeConfig, cfg: &AppConfig) -> Result<(), WebError> {
     if cfg.tuning.engine == shunt_core::EngineKind::XrayRust

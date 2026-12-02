@@ -103,6 +103,11 @@ pub fn render_core_config(
             "xray-rust does not support Hysteria2 outbounds; switch to Xray-core".into(),
         ));
     }
+    if config.tuning.engine == EngineKind::XrayRust && effective_tproxy == TproxyMode::Redirect {
+        return Err(CoreError::Engine(
+            "xray-rust only supports Linux TPROXY mode (not Redirect); install kmod-nft-tproxy + kmod-nft-socket or use Xray-core".into(),
+        ));
+    }
 
     let tproxy_str = match effective_tproxy {
         TproxyMode::Tproxy => "tproxy",
@@ -1062,6 +1067,27 @@ mod tests {
         assert_eq!(
             rs_env,
             vec![("XRAY_TUN_PROFILE".into(), "low-memory".into())]
+        );
+    }
+
+    #[test]
+    fn xray_rust_rejects_redirect_mode_and_accepts_tproxy() {
+        let mut cfg = AppConfig::default();
+        cfg.tuning.engine = EngineKind::XrayRust;
+        let node = crate::parser::parse_node_uri(
+            "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?type=xhttp&security=reality&sni=example.com&pbk=ABC#t",
+        )
+        .expect("vless");
+
+        let rs_redirect_err = render_core_config(&cfg, &node, TproxyMode::Redirect)
+            .expect_err("xray-rust must reject Redirect mode");
+        assert!(rs_redirect_err.to_string().contains("TPROXY"));
+
+        let rs_tproxy = render_core_config(&cfg, &node, TproxyMode::Tproxy)
+            .expect("xray-rust accepts Tproxy mode");
+        assert_eq!(
+            rs_tproxy["inbounds"][0]["streamSettings"]["sockopt"]["tproxy"],
+            "tproxy"
         );
     }
 

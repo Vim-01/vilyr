@@ -164,6 +164,7 @@ export function EngineView(): JSX.Element {
         <div className="grid-2">
           {(['xray_core', 'xray_rust'] as EngineKind[]).map((kind) => {
             const isSelected = eng?.tuning.engine === kind;
+            const needsTproxy = kind === 'xray_rust' && eng?.effective_tproxy_mode === 'redirect';
             const binOk =
               kind === 'xray_core'
                 ? eng?.available_binaries.xray_core_exists
@@ -179,19 +180,22 @@ export function EngineView(): JSX.Element {
               >
                 <div className="row-between">
                   <strong>{kind === 'xray_core' ? 'Xray-core (Go, 40 MiB cap)' : 'xray-rust (Rust low-mem)'}</strong>
-                  <span className={`chip ${binOk ? 'chip-success' : 'chip-warning'}`}>
-                    {binOk ? 'binary ready' : 'missing binary'}
-                  </span>
+                  <div className="chip-row">
+                    {needsTproxy && <span className="chip chip-warning">{t('requiresTproxy')}</span>}
+                    <span className={`chip ${binOk ? 'chip-success' : 'chip-warning'}`}>
+                      {binOk ? 'binary ready' : 'missing binary'}
+                    </span>
+                  </div>
                 </div>
                 <p className="muted" style={{ fontSize: '0.8rem', margin: '8px 0 12px' }}>
                   {kind === 'xray_core'
                     ? 'Full XHTTP, VLESS+REALITY, Hysteria2, and Go GOMEMLIMIT=40MiB GC profile.'
-                    : 'Zero-GC Rust data plane (XRAY_TUN_PROFILE=low-memory); no Hysteria2 outbound.'}
+                    : 'Zero-GC Rust data plane (XRAY_TUN_PROFILE=low-memory); requires Linux TPROXY (kmod-nft-tproxy + kmod-nft-socket), no Hysteria2 outbound.'}
                 </p>
                 <RippleButton
                   size="sm"
                   variant={isSelected ? 'tonal' : 'filled'}
-                  disabled={isSelected || rbPending || busy}
+                  disabled={isSelected || rbPending || busy || needsTproxy}
                   onClick={() => handleSwitchEngine(kind)}
                 >
                   {isSelected ? t('activeCore') : t('switchEngine')}
